@@ -259,6 +259,57 @@ def is_rclone_repo(repo_path: str) -> bool:
     return repo_path.startswith("rclone:")
 
 
+def windows_to_wsl_path(windows_path: str) -> str:
+    """Convert a Windows path to WSL path format.
+
+    Examples:
+        C:/Users/alice/foo -> /mnt/c/Users/alice/foo
+        C:\\Users\\alice\\foo -> /mnt/c/Users/alice/foo
+        D:/data -> /mnt/d/data
+
+    Args:
+        windows_path: Windows-style path (with drive letter)
+
+    Returns:
+        WSL-compatible path under /mnt/
+    """
+    # Normalize backslashes to forward slashes
+    path = windows_path.replace('\\', '/')
+
+    # Check for drive letter (e.g., C:/ or C:)
+    if len(path) >= 2 and path[1] == ':':
+        drive_letter = path[0].lower()
+        rest = path[2:]
+        if rest.startswith('/'):
+            rest = rest[1:]
+        return f"/mnt/{drive_letter}/{rest}"
+
+    # Already a Unix-style path or relative path
+    return path
+
+
+def is_wsl_available() -> bool:
+    """Check if WSL is available on this system.
+
+    Returns:
+        True if WSL command is available and working.
+    """
+    if sys.platform != "win32":
+        return False
+
+    try:
+        result = subprocess.run(
+            ["wsl", "--status"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=0x08000000  # CREATE_NO_WINDOW
+        )
+        return result.returncode == 0
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+
+
 def is_cloud_path(path: str) -> bool:
     """Check if path is a cloud destination (e.g., onedrive:, gdrive:).
 
@@ -310,7 +361,7 @@ def get_repo_path(repo_config: Dict[str, Any]) -> str:
 VALID_REPO_FIELDS = {
     'name', 'repo', 'password', 'password_env', 'password_file', 'password_command',
     'sources', 'exclude', 'exclude_file', 'exclude_if_present',
-    'retention', 'use-vss', 'sync-from', 'sync-to', 'tags', 'one-file-system',
+    'retention', 'prune-interval', 'backup-interval', 'use-vss', 'sync-from', 'sync-to', 'tags', 'one-file-system', 'wsl',
 }
 
 REQUIRED_REPO_FIELDS = {'name', 'repo', 'sources'}
@@ -374,12 +425,15 @@ def load_config(config_path: Optional[str] = None, validate_sources: bool = True
             print(f"Error: Missing required field(s) in repository '{repo_name}': {', '.join(sorted(missing_fields))}", file=sys.stderr)
             sys.exit(1)
 
-        # Normalize paths for current OS (except rclone: paths)
+        # Normalize paths for current OS (except rclone: paths and WSL repos)
+        use_wsl = repo.get('wsl', False)
         if 'repo' in repo and not is_rclone_repo(repo['repo']):
             repo['repo'] = os.path.normpath(repo['repo'])
-        if 'sources' in repo:
+        if 'sources' in repo and not use_wsl:
+            # Don't normalize WSL sources - they're Linux paths
             repo['sources'] = [os.path.normpath(s) for s in repo['sources']]
-        if 'exclude_file' in repo:
+        if 'exclude_file' in repo and not use_wsl:
+            # Don't normalize WSL exclude_file - they're Linux paths
             repo['exclude_file'] = [os.path.normpath(f) for f in repo['exclude_file']]
         if 'password_file' in repo:
             repo['password_file'] = os.path.normpath(repo['password_file'])
@@ -416,6 +470,7 @@ class ResticRunner:
             env: Environment dict (default: inherit from os.environ)
             repo_config: Repository config dict - if provided, automatically gets
                          password and sets up environment. Mutually exclusive with env.
+                         If repo_config has 'wsl: true', runs via WSL.
             dry_run: If True, log command but don't execute
             wait: If True, wait for completion. If False, return Popen process.
             capture_output: If True, capture stdout/stderr. If False, let output flow to terminal.
@@ -423,6 +478,8 @@ class ResticRunner:
         Returns:
             (success, stdout, stderr, process) - process is None for sync calls
         """
+        use_wsl = repo_config.get('wsl', False) if repo_config else False
+
         # Handle repo_config - automatically sets up environment with password
         if repo_config is not None:
             if env is not None:
@@ -430,9 +487,11 @@ class ResticRunner:
 
             env = os.environ.copy()
 
-            # Set repository path
+            # Set repository path (convert to WSL path if needed)
             repo_path = get_repo_path(repo_config)
             if repo_path:
+                if use_wsl and not is_rclone_repo(repo_path):
+                    repo_path = windows_to_wsl_path(repo_path)
                 env["RESTIC_REPOSITORY"] = repo_path
 
             # Set password using the lookup chain
@@ -440,13 +499,54 @@ class ResticRunner:
             if password:
                 env["RESTIC_PASSWORD"] = password
             elif password_method == "password_file":
-                env["RESTIC_PASSWORD_FILE"] = repo_config.get('password_file', '')
+                pf = repo_config.get('password_file', '')
+                if use_wsl:
+                    pf = windows_to_wsl_path(pf)
+                env["RESTIC_PASSWORD_FILE"] = pf
             elif password_method == "password_command":
                 env["RESTIC_PASSWORD_COMMAND"] = repo_config.get('password_command', '')
             # If no password found, restic may fail or use empty password
 
-        # Build command
-        cmd = [RESTIC_EXE] + args
+        # Build command - use WSL if configured
+        if use_wsl:
+            # Build environment exports for WSL
+            wsl_env_exports = []
+            if env and "RESTIC_REPOSITORY" in env:
+                # Quote the repository path in case it has special characters
+                repo_val = env['RESTIC_REPOSITORY'].replace("'", "'\\''")
+                wsl_env_exports.append(f"RESTIC_REPOSITORY='{repo_val}'")
+            if env and "RESTIC_PASSWORD" in env:
+                # Quote the password in case it has special characters
+                pwd_val = env['RESTIC_PASSWORD'].replace("'", "'\\''")
+                wsl_env_exports.append(f"RESTIC_PASSWORD='{pwd_val}'")
+            if env and "RESTIC_PASSWORD_FILE" in env:
+                pf_val = env['RESTIC_PASSWORD_FILE'].replace("'", "'\\''")
+                wsl_env_exports.append(f"RESTIC_PASSWORD_FILE='{pf_val}'")
+
+            # Build the command to run inside WSL with proper quoting
+            # Use shlex.quote equivalent for each argument
+            def shell_quote(s: str) -> str:
+                """Quote a string for safe shell usage (single-quote style)."""
+                if not s:
+                    return "''"
+                # If no special chars, return as-is
+                if s.isalnum() or all(c in '-_./:=' for c in s if not c.isalnum()):
+                    return s
+                # Otherwise, wrap in single quotes and escape existing single quotes
+                return "'" + s.replace("'", "'\\''") + "'"
+
+            restic_cmd = ["restic"] + [shell_quote(arg) for arg in args]
+            wsl_cmd_str = " ".join(restic_cmd)
+
+            if wsl_env_exports:
+                wsl_full_cmd = " && ".join([f"export {e}" for e in wsl_env_exports]) + " && " + wsl_cmd_str
+            else:
+                wsl_full_cmd = wsl_cmd_str
+
+            cmd = ["wsl", "bash", "-c", wsl_full_cmd]
+        else:
+            cmd = [RESTIC_EXE] + args
+
         cmd_str = subprocess.list2cmdline(cmd)
 
         if dry_run:
@@ -463,7 +563,7 @@ class ResticRunner:
                 if capture_output:
                     result = subprocess.run(
                         cmd,
-                        env=env,
+                        env=env if not use_wsl else None,  # WSL handles its own env
                         capture_output=True,
                         text=True,
                         encoding='utf-8',
@@ -473,7 +573,7 @@ class ResticRunner:
                 else:
                     result = subprocess.run(
                         cmd,
-                        env=env,
+                        env=env if not use_wsl else None,
                         creationflags=creation_flags
                     )
                     return result.returncode == 0, "", "", None
@@ -481,7 +581,7 @@ class ResticRunner:
                 # For streaming output - return process for caller to manage
                 process = subprocess.Popen(
                     cmd,
-                    env=env,
+                    env=env if not use_wsl else None,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -491,7 +591,9 @@ class ResticRunner:
                 return True, "", "", process
 
         except FileNotFoundError:
-            if not self._restic_not_found_warned:
+            if use_wsl:
+                print("ERROR: 'wsl' not found. Ensure WSL is installed.", file=sys.stderr)
+            elif not self._restic_not_found_warned:
                 print("ERROR: 'restic' not found. Ensure restic is in your PATH.", file=sys.stderr)
                 self._restic_not_found_warned = True
             return False, "", "restic_not_found", None
@@ -1150,8 +1252,345 @@ def cleanup_status_file(valid_repo_names: List[str]) -> None:
             logging.debug(f"Cleaned up stale status for '{key}'")
             changed = True
 
+    if "prune" in status:
+        stale_keys = [key for key in status["prune"] if key not in valid_repo_names]
+        for key in stale_keys:
+            del status["prune"][key]
+            logging.debug(f"Cleaned up stale prune status for '{key}'")
+            changed = True
+
+    # Note: "backup" section no longer used - we query restic directly for snapshot times
+
     if changed:
         _save_status_file(status)
+
+
+def get_last_prune_time(repo_name: str) -> Optional[datetime]:
+    """Get the last successful prune time for a repository.
+
+    Args:
+        repo_name: Name of the repository
+
+    Returns:
+        datetime of last prune, or None if never pruned.
+    """
+    status = _load_status_file()
+    prune_status = status.get("prune", {}).get(repo_name, {})
+    last_prune_str = prune_status.get("last_prune")
+
+    if not last_prune_str:
+        return None
+
+    try:
+        return datetime.fromisoformat(last_prune_str.replace('Z', '+00:00'))
+    except (ValueError, TypeError):
+        return None
+
+
+def update_prune_status(repo_name: str, success: bool, error: Optional[str] = None) -> None:
+    """Update the prune status for a repository.
+
+    Args:
+        repo_name: Name of the repository
+        success: Whether the prune succeeded
+        error: Error message if prune failed
+    """
+    status = _load_status_file()
+    if "prune" not in status:
+        status["prune"] = {}
+
+    status["prune"][repo_name] = {
+        "last_prune": datetime.now(timezone.utc).isoformat(),
+        "success": success,
+        "error": error
+    }
+    _save_status_file(status)
+
+
+def update_backup_status(
+    repo_name: str,
+    source: str,
+    success: bool,
+    error: Optional[str] = None,
+    snapshot_id: Optional[str] = None
+) -> None:
+    """Update the backup status for a repository source.
+
+    Args:
+        repo_name: Name of the repository
+        source: Source path that was backed up
+        success: Whether the backup succeeded
+        error: Error message if backup failed
+        snapshot_id: Short ID of the created snapshot (if successful)
+    """
+    status = _load_status_file()
+    if "backup" not in status:
+        status["backup"] = {}
+
+    key = f"{repo_name}:{source}"
+    status["backup"][key] = {
+        "last_backup": datetime.now(timezone.utc).isoformat(),
+        "success": success,
+        "error": error,
+        "snapshot_id": snapshot_id
+    }
+    _save_status_file(status)
+
+
+def get_backup_status(repo_name: str, source: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Get backup status for a repository.
+
+    Args:
+        repo_name: Name of the repository
+        source: Optional specific source path (if None, returns first matching repo entry)
+
+    Returns:
+        Status dict or None if not found.
+    """
+    status = _load_status_file()
+    backup_status = status.get("backup", {})
+
+    if source:
+        key = f"{repo_name}:{source}"
+        return backup_status.get(key)
+    else:
+        # Return any entry for this repo
+        for key, val in backup_status.items():
+            if key.startswith(f"{repo_name}:"):
+                return val
+        return None
+
+
+def get_all_backup_errors() -> List[Dict[str, Any]]:
+    """Get all backup errors from the status file.
+
+    Returns:
+        List of dicts with repo, source, error, and timestamp for each failure.
+    """
+    status = _load_status_file()
+    backup_status = status.get("backup", {})
+    errors = []
+
+    for key, val in backup_status.items():
+        if not val.get("success", True):
+            parts = key.split(":", 1)
+            repo_name = parts[0]
+            source = parts[1] if len(parts) > 1 else "unknown"
+            errors.append({
+                "repo": repo_name,
+                "source": source,
+                "error": val.get("error", "Unknown error"),
+                "last_backup": val.get("last_backup")
+            })
+
+    return errors
+
+
+def update_sync_from_status(
+    repo_name: str,
+    source: str,
+    destination: str,
+    success: bool,
+    error: Optional[str] = None
+) -> None:
+    """Update the sync-from status for a repository.
+
+    Args:
+        repo_name: Name of the repository
+        source: Source path that was synced from
+        destination: Destination path that was synced to
+        success: Whether the sync succeeded
+        error: Error message if sync failed
+    """
+    status = _load_status_file()
+    if "sync_from" not in status:
+        status["sync_from"] = {}
+
+    key = f"{repo_name}:{source}:{destination}"
+    status["sync_from"][key] = {
+        "last_sync": datetime.now(timezone.utc).isoformat(),
+        "success": success,
+        "error": error
+    }
+    _save_status_file(status)
+
+
+def get_sync_from_errors() -> List[Dict[str, Any]]:
+    """Get all sync-from errors from the status file.
+
+    Returns:
+        List of dicts with repo, source, destination, error info.
+    """
+    status = _load_status_file()
+    sync_status = status.get("sync_from", {})
+    errors = []
+
+    for key, val in sync_status.items():
+        if not val.get("success", True):
+            parts = key.split(":", 2)
+            errors.append({
+                "repo": parts[0] if len(parts) > 0 else "unknown",
+                "source": parts[1] if len(parts) > 1 else "unknown",
+                "destination": parts[2] if len(parts) > 2 else "unknown",
+                "error": val.get("error", "Unknown error"),
+                "last_sync": val.get("last_sync")
+            })
+
+    return errors
+
+
+def should_prune(repo_config: Dict[str, Any], default_interval_seconds: int = 4 * 7 * 24 * 3600) -> Tuple[bool, Optional[int], Optional[int]]:
+    """Check if a repository should be pruned based on its prune interval.
+
+    Args:
+        repo_config: Repository configuration dict
+        default_interval_seconds: Default prune interval if not specified (4 weeks)
+
+    Returns:
+        Tuple of (should_prune, elapsed_seconds, interval_seconds)
+        - should_prune: True if prune should run
+        - elapsed_seconds: Seconds since last prune (None if never pruned)
+        - interval_seconds: Configured interval (0 if disabled)
+    """
+    repo_name = repo_config.get('name', '')
+
+    # Get configured interval (default 4 weeks)
+    interval_str = repo_config.get('prune-interval', '')
+    interval_seconds = parse_interval(interval_str, default_seconds=default_interval_seconds)
+
+    # If interval is 0, pruning is disabled
+    if interval_seconds == 0:
+        return False, None, 0
+
+    # Check last prune time
+    last_prune = get_last_prune_time(repo_name)
+    if last_prune is None:
+        # Never pruned - should prune
+        return True, None, interval_seconds
+
+    now = datetime.now(timezone.utc)
+    elapsed = (now - last_prune).total_seconds()
+
+    return elapsed >= interval_seconds, int(elapsed), interval_seconds
+
+
+def format_duration(seconds: int) -> str:
+    """Format duration in seconds to human-readable string.
+
+    Args:
+        seconds: Duration in seconds
+
+    Returns:
+        Human-readable string like "5d", "2w", "3h"
+    """
+    if seconds >= 7 * 24 * 3600:
+        weeks = seconds // (7 * 24 * 3600)
+        return f"{weeks}w"
+    elif seconds >= 24 * 3600:
+        days = seconds // (24 * 3600)
+        return f"{days}d"
+    elif seconds >= 3600:
+        hours = seconds // 3600
+        return f"{hours}h"
+    elif seconds >= 60:
+        minutes = seconds // 60
+        return f"{minutes}m"
+    else:
+        return f"{seconds}s"
+
+
+def get_latest_snapshot_time(runner: 'ResticRunner', repo_config: Dict[str, Any]) -> Optional[datetime]:
+    """Query restic for the latest snapshot timestamp.
+
+    This provides the actual last backup time from restic itself,
+    making restic the single source of truth for backup state.
+
+    Args:
+        runner: ResticRunner instance for executing commands
+        repo_config: Repository configuration dict
+
+    Returns:
+        datetime of latest snapshot, or None if no snapshots or error.
+    """
+    success, stdout, stderr, _ = runner.run(
+        ["snapshots", "--json", "--latest", "1"],
+        repo_config=repo_config
+    )
+    if not success or not stdout.strip():
+        return None
+
+    try:
+        snapshots = json.loads(stdout)
+        if not snapshots:
+            return None
+
+        # Handle timezone format: "2024-12-11T10:30:00.123456789+11:00"
+        # Python's fromisoformat() only handles up to 6 decimal places (microseconds)
+        time_str = snapshots[0]['time']
+
+        # Truncate nanoseconds to microseconds if present
+        if '.' in time_str:
+            base, frac_and_tz = time_str.split('.', 1)
+            # Find where timezone starts (+ or - after the decimal)
+            for i, c in enumerate(frac_and_tz):
+                if c in '+-' and i > 0:
+                    frac = frac_and_tz[:i][:6]  # max 6 digits for microseconds
+                    tz = frac_and_tz[i:]
+                    time_str = f"{base}.{frac}{tz}"
+                    break
+
+        return datetime.fromisoformat(time_str.replace('Z', '+00:00'))
+
+    except (json.JSONDecodeError, KeyError, IndexError, ValueError) as e:
+        logging.debug(f"Error parsing snapshot time: {e}")
+        return None
+
+
+def should_backup(
+    runner: 'ResticRunner',
+    repo_config: Dict[str, Any],
+    tolerance: float = 0.05
+) -> Tuple[bool, Optional[int], int]:
+    """Check if a repository should be backed up based on its backup interval.
+
+    Queries restic directly for the latest snapshot time, making restic
+    the single source of truth for backup state.
+
+    Uses a tolerance (default 5%) to handle timing drift from schedulers.
+    For example, with a 15m interval and 5% tolerance, backup runs if >= 14m15s elapsed.
+    This prevents edge cases where scheduler timing and backup duration cause skips.
+
+    Args:
+        runner: ResticRunner instance for querying restic
+        repo_config: Repository configuration dict
+        tolerance: Fraction of interval to use as tolerance (default 0.05 = 5%)
+
+    Returns:
+        Tuple of (should_backup, elapsed_seconds, interval_seconds)
+        - should_backup: True if backup should run
+        - elapsed_seconds: Seconds since last backup (None if never backed up)
+        - interval_seconds: Configured interval (0 means always backup)
+    """
+    # Get configured interval (default 0 = always backup, no interval)
+    interval_str = repo_config.get('backup-interval', '')
+    interval_seconds = parse_interval(interval_str, default_seconds=0)
+
+    # If interval is 0, always backup (no throttling)
+    if interval_seconds == 0:
+        return True, None, 0
+
+    # Query restic for latest snapshot time (single source of truth)
+    last_backup = get_latest_snapshot_time(runner, repo_config)
+    if last_backup is None:
+        # No snapshots yet - should backup
+        return True, None, interval_seconds
+
+    now = datetime.now(timezone.utc)
+    elapsed = (now - last_backup).total_seconds()
+
+    # Apply tolerance: backup if >= 95% of interval has elapsed
+    threshold = interval_seconds * (1 - tolerance)
+    return elapsed >= threshold, int(elapsed), interval_seconds
 
 
 def show_toast_notification(title: str, message: str) -> None:
@@ -1206,19 +1645,36 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         print(f"Message: {message}")
 
 
-def parse_interval(interval_str: str) -> int:
-    """Parse interval string (e.g., '60m', '1h', '30s') to seconds.
+def parse_interval(interval_str: str, default_seconds: int = 3600) -> int:
+    """Parse interval string (e.g., '60m', '1h', '1d', '4w') to seconds.
+
+    Supported suffixes:
+        s - seconds (e.g., '30s')
+        m - minutes (e.g., '60m')
+        h - hours (e.g., '24h')
+        d - days (e.g., '7d')
+        w - weeks (e.g., '4w')
 
     Args:
         interval_str: Interval string with optional unit suffix
+        default_seconds: Default value if interval_str is empty/None
 
     Returns:
-        Interval in seconds
+        Interval in seconds, or 0 if interval_str is '0' or 'never'
     """
     if not interval_str:
-        return 3600  # default 1 hour
+        return default_seconds
     interval_str = str(interval_str).strip().lower()
-    if interval_str.endswith('h'):
+
+    # Special values to disable
+    if interval_str in ('0', 'never', 'disabled', 'off'):
+        return 0
+
+    if interval_str.endswith('w'):
+        return int(interval_str[:-1]) * 7 * 24 * 3600
+    elif interval_str.endswith('d'):
+        return int(interval_str[:-1]) * 24 * 3600
+    elif interval_str.endswith('h'):
         return int(interval_str[:-1]) * 3600
     elif interval_str.endswith('m'):
         return int(interval_str[:-1]) * 60
@@ -1245,3 +1701,104 @@ def format_size(size_bytes: int) -> str:
         return f"{size_bytes / 1024:.2f} KB"
     else:
         return f"{size_bytes} B"
+
+
+def diagnose_rclone_issues(dest_id: str) -> List[str]:
+    """Run rclone diagnostics when sync failures are detected.
+
+    Performs several checks:
+    1. Verifies rclone is installed and in PATH
+    2. Lists configured remotes to verify the target remote exists
+    3. Attempts to access the remote to verify authentication
+
+    Args:
+        dest_id: Destination ID like "rclone:onedrive:mybackups/..." or just "onedrive:mybackups"
+
+    Returns:
+        List of diagnostic messages.
+    """
+    diagnostics = []
+
+    # Extract remote name from dest_id
+    if dest_id.startswith('rclone:'):
+        remote_path = dest_id[7:]  # Strip "rclone:" prefix
+    else:
+        remote_path = dest_id
+
+    remote_name = remote_path.split(':')[0] if ':' in remote_path else remote_path
+
+    # Check 1: Is rclone in PATH?
+    try:
+        creation_flags = 0x08000000 if sys.platform == "win32" else 0
+        result = subprocess.run(
+            [RCLONE_EXE, "version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=creation_flags
+        )
+        if result.returncode == 0:
+            version_line = result.stdout.strip().split('\n')[0]
+            diagnostics.append(f"  rclone: OK ({version_line})")
+        else:
+            diagnostics.append(f"  rclone: FAILED to run (exit {result.returncode})")
+            return diagnostics
+    except FileNotFoundError:
+        diagnostics.append("  rclone: NOT FOUND in PATH")
+        return diagnostics
+    except subprocess.TimeoutExpired:
+        diagnostics.append("  rclone: TIMEOUT running 'rclone version'")
+        return diagnostics
+    except Exception as e:
+        diagnostics.append(f"  rclone: ERROR - {e}")
+        return diagnostics
+
+    # Check 2: List configured remotes
+    try:
+        result = subprocess.run(
+            [RCLONE_EXE, "listremotes"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=creation_flags
+        )
+        if result.returncode == 0:
+            remotes = [r.rstrip(':') for r in result.stdout.strip().split('\n') if r]
+            if remote_name in remotes:
+                diagnostics.append(f"  remote '{remote_name}': configured")
+            else:
+                diagnostics.append(f"  remote '{remote_name}': NOT CONFIGURED!")
+                diagnostics.append(f"  available remotes: {', '.join(remotes) if remotes else '(none)'}")
+                return diagnostics
+        else:
+            diagnostics.append(f"  listremotes: FAILED (exit {result.returncode})")
+            return diagnostics
+    except subprocess.TimeoutExpired:
+        diagnostics.append("  listremotes: TIMEOUT")
+        return diagnostics
+    except Exception as e:
+        diagnostics.append(f"  listremotes: ERROR - {e}")
+        return diagnostics
+
+    # Check 3: Try to list the remote root (verifies auth)
+    try:
+        result = subprocess.run(
+            [RCLONE_EXE, "lsd", f"{remote_name}:", "--max-depth", "1"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            creationflags=creation_flags
+        )
+        if result.returncode == 0:
+            diagnostics.append(f"  remote access: OK")
+        else:
+            diagnostics.append(f"  remote access: FAILED")
+            if result.stderr:
+                for line in result.stderr.strip().split('\n')[:5]:
+                    diagnostics.append(f"    {line}")
+    except subprocess.TimeoutExpired:
+        diagnostics.append("  remote access: TIMEOUT (auth may have expired)")
+    except Exception as e:
+        diagnostics.append(f"  remote access: ERROR - {e}")
+
+    return diagnostics

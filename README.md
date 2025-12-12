@@ -241,6 +241,30 @@ Options:
 - `--repo name1,name2` — Search specific repositories
 - `--restore [dir]` — Restore found file to directory (default: ~/Downloads)
 
+## Backup Intervals
+
+By default, all repositories are backed up every time the scheduled task runs (every 15 minutes). For cloud repositories or slow destinations, you can set a per-repo `backup-interval` to reduce frequency:
+
+```yaml
+repositories:
+  - name: mysrc-local
+    repo: C:/backups/local
+    # No backup-interval = runs every 15 minutes (default)
+
+  - name: mysrc-cloud
+    repo: rclone:onedrive:Backups/mysrc
+    backup-interval: 3h    # Only backup every 3 hours
+```
+
+Supported units: `s` (seconds), `m` (minutes), `h` (hours), `d` (days), `w` (weeks)
+
+The script tracks last backup time and shows status:
+```
+[skip] mysrc-cloud: backup interval not elapsed (last: 45m ago, next in ~2h)
+```
+
+Use `--force` to override intervals and backup all repos immediately.
+
 ## Retention Policies
 
 Restic uses an imperative retention model - you specify which snapshots to keep each time you run `forget`. The scripts apply these policies automatically after each backup.
@@ -254,12 +278,45 @@ retention:
   keep-monthly: 24      # Keep 1 snapshot per month for 24 months
   keep-yearly: 5        # Keep 1 snapshot per year for 5 years
   # keep-within: 2d     # Keep all snapshots within 2 days
+
+# Auto-prune interval (default: 4 weeks)
+prune-interval: 4w
 ```
 
-Run with `--prune` to also remove unreferenced data:
+### Pruning and Disk Space
+
+When `restic forget` removes old snapshots, it only deletes the snapshot metadata. The actual data blobs remain in the repository. To reclaim disk space, you need to **prune** — which removes data blobs that are no longer referenced by any snapshot.
+
+**Why not prune every time?** Pruning is CPU and I/O intensive, especially for large repositories. It scans all data to determine what's still referenced. Running it on every backup would significantly slow down routine backups.
+
+**Solution: Auto-prune on a schedule.** The `prune-interval` setting controls how often pruning runs automatically:
+
+```yaml
+prune-interval: 4w    # Prune every 4 weeks (default)
+prune-interval: 2w    # Prune every 2 weeks (for active repos)
+prune-interval: 7d    # Prune weekly
+prune-interval: never # Disable auto-prune (manual only)
+```
+
+Supported units: `s` (seconds), `m` (minutes), `h` (hours), `d` (days), `w` (weeks)
+
+**Force immediate prune** with the `--prune` flag:
 ```
 python restic-start-backups.py --prune
 ```
+
+The script tracks the last prune time per repository and shows status:
+```
+[prune] Skipping prune (last: 5d ago, next in ~23d)
+[prune] Auto-pruning (last prune: 4w ago)
+```
+
+## Safety Features
+
+- **Path validation** — Prevents dangerous sync operations to protected system directories
+- **Config validation** — Validates field names and warns about typos or unknown settings
+- **Dry-run mode** — All scripts support `--dry-run` to preview actions without making changes
+- **Test isolation** — Comprehensive test suite with 73 tests using isolated temp directories
 
 ## Common Options
 
@@ -279,3 +336,66 @@ All scripts support:
 ## License
 
 MIT License - see [LICENSE](LICENSE) for details.
+
+---
+
+## FYI: OneDrive Authentication with rclone
+
+Setting up OneDrive with rclone is straightforward - no Azure portal or app registration required.
+
+### Standard Setup (Windows/macOS with browser)
+
+```bash
+rclone config
+```
+
+1. Choose `n` for new remote
+2. Name it `onedrive`
+3. Choose `onedrive` from the list (or enter the number)
+4. Leave client_id and client_secret blank (use rclone's defaults)
+5. Choose your account type:
+   - `1` for OneDrive Personal
+   - `2` for OneDrive Business
+6. Press Enter to accept defaults for the remaining options
+7. Choose `y` to auto-config - browser opens for Microsoft login
+8. Log in and authorize rclone
+9. If Business: select "OneDrive (business)" and confirm your drive
+10. Confirm with `y`
+
+Test it: `rclone lsd onedrive:`
+
+### WSL Setup
+
+WSL can't open a browser, but it prints a URL you can paste into Windows Firefox/Chrome:
+
+```bash
+rclone config
+```
+
+1. `n` for new remote
+2. Name it `onedrive`
+3. Storage type: `30` (Microsoft OneDrive)
+4. Leave `client_id` empty (press Enter)
+5. Leave `client_secret` empty (press Enter)
+6. Region: `1` (Microsoft Cloud Global)
+7. Advanced config: `n`
+8. Auto config: `y`
+9. rclone prints: `If your browser doesn't open automatically go to the following link: http://127.0.0.1:53682/auth?state=...`
+10. **Paste that URL into Firefox/Chrome on Windows** - log in and authorize
+11. Back in WSL, rclone says "Got code"
+12. Config type: `1` (OneDrive Personal or Business)
+13. Drive: `1` (OneDrive business) - or whichever matches your account
+14. Confirm the root drive: `y`
+15. Confirm config: `y`
+
+Test it: `rclone lsd onedrive:`
+
+### Token Refresh
+
+If you get OAuth errors like `couldn't fetch token - maybe it has expired?`:
+
+```bash
+rclone config reconnect onedrive:
+```
+
+Same flow - paste the URL into Windows browser when prompted.

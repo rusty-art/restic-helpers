@@ -70,6 +70,16 @@ repositories:
       # keep-within-hourly: 1d  # Keep hourly for last day
       # keep-within-daily: 7d   # Keep daily for last week
 
+    # Backup interval - how often this repo is backed up
+    # Default: no interval (backs up every time the scheduled task runs, e.g., 15m)
+    # Useful for cloud repos that don't need frequent backups
+    # Supported units: s (seconds), m (minutes), h (hours), d (days), w (weeks)
+    # backup-interval: 3h   # Only backup this repo every 3 hours
+
+    # Auto-prune interval - how often to run 'forget --prune' to reclaim disk space
+    # Default: 4w (4 weeks). Set to 'never' or '0' to disable auto-prune.
+    # prune-interval: 4w
+
     # Windows VSS (Volume Shadow Copy) - backs up locked files
     # Requires Administrator privileges
     use-vss: true
@@ -164,6 +174,34 @@ repositories:
   #     - type: rclone
   #       remote-path: "onedrive:Backups/nas-backup"
   #       interval: 120m
+
+  # WSL (Windows Subsystem for Linux) repository example
+  # Runs restic inside WSL to avoid Windows permission errors when backing up Linux files
+  # Requires: restic installed inside WSL (sudo apt install restic)
+  # - name: linux-src-backup
+  #   repo: "C:/restic-repos/linux-src"  # Windows path - auto-converted to /mnt/c/...
+  #   password_env: "RESTIC_PASSWORD_LINUX"
+  #   wsl: true  # Run restic inside WSL
+  #
+  #   sources:
+  #     - /home/username/projects  # Native Linux paths (not //wsl.localhost/...)
+  #
+  #   exclude:
+  #     - "__pycache__/"
+  #     - "*.pyc"
+  #     - "node_modules/"
+  #     - ".git/"
+  #     - "venv/"
+  #
+  #   # Exclude file must also be a native Linux path
+  #   exclude_file:
+  #     - /home/username/projects/.backup-ignore
+  #
+  #   retention:
+  #     keep-last: 50
+  #     keep-daily: 30
+  #
+  #   use-vss: false  # VSS not applicable for WSL
 
 # Example .env.local file (create in same directory as scripts):
 # RESTIC_PASSWORD_MY_DOCUMENTS=your-secure-password

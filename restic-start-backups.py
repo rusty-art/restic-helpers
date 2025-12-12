@@ -12,7 +12,7 @@ Creates backups (snapshots) for all configured repositories and sources. Feature
 Usage:
     python restic-start-backups.py              # Run backups (auto-registers on first admin run)
     python restic-start-backups.py --dry-run    # Show what would be done
-    python restic-start-backups.py --prune      # Also run forget --prune after backup
+    python restic-start-backups.py --prune      # Force prune now (skips backup if interval not elapsed)
     python restic-start-backups.py --no-elevation  # Skip admin elevation (no VSS support)
     python restic-start-backups.py --register   # Register scheduled task only (no backup)
 
@@ -32,6 +32,7 @@ import subprocess
 import signal
 import atexit
 import json
+import time
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Tuple, Optional
 
@@ -124,10 +125,12 @@ def preflight_checks(config: Dict[str, Any], runner: utils.ResticRunner) -> Tupl
                 errors.append(f"ERROR: No password configured for repository '{repo_name}'")
 
     # 3. Check source paths exist (warnings, not errors)
+    # Skip check for WSL repos - Linux paths can't be validated from Windows
     for repo in config.get('repositories', []):
         repo_name = repo.get('name', 'unknown')
+        use_wsl = repo.get('wsl', False)
         for source in repo.get('sources', []):
-            if not os.path.exists(source):
+            if not use_wsl and not os.path.exists(source):
                 warnings.append(f"Warning: Source path does not exist for '{repo_name}': {source}")
 
     # 4. If rclone is needed, validate remotes are configured
@@ -229,6 +232,7 @@ def build_backup_command(
         List of command arguments (without 'restic' prefix)
     """
     cmd = ["backup", source]
+    use_wsl = repo_config.get('wsl', False)
 
     # Add exclude patterns
     for pattern in repo_config.get('exclude', []):
@@ -236,7 +240,11 @@ def build_backup_command(
 
     # Add exclude files (like .gitignore)
     for exclude_file in repo_config.get('exclude_file', []):
-        if os.path.exists(exclude_file):
+        if use_wsl:
+            # For WSL, paths are Linux paths - just include them directly
+            # (we can't check existence from Windows for Linux paths)
+            cmd.extend(["--exclude-file", exclude_file])
+        elif os.path.exists(exclude_file):
             cmd.extend(["--exclude-file", exclude_file])
         else:
             # Also check in source directory
@@ -364,7 +372,8 @@ def run_backup_job(
     scheduled: bool = False,
     dry_run: bool = False,
     do_prune: bool = False,
-    force_sync: bool = False
+    force_sync: bool = False,
+    skip_backup: bool = False
 ) -> bool:
     """Runs the backup for a single repository configuration.
 
@@ -375,6 +384,7 @@ def run_backup_job(
         dry_run: If True, simulate without making changes
         do_prune: If True, run forget --prune after backup
         force_sync: If True, force sync regardless of interval
+        skip_backup: If True, skip backup sources (for prune-only runs)
 
     Returns:
         True if backup (and cloud sync if configured) succeeded.
@@ -382,13 +392,16 @@ def run_backup_job(
     repo_name = repo_config['name']
     sources = repo_config.get('sources', [])
     has_sync = utils.has_sync_destinations(repo_config)
+    use_wsl = repo_config.get('wsl', False)
+    start_time = time.time()
 
     # Visual header for repo
     print(f"\n{'='*60}")
     print(f"  {repo_name}")
     print(f"{'='*60}")
-    print(f"Repository: {utils.get_repo_path(repo_config)}")
-    print(f"Sources: {', '.join(sources)}")
+    print(f"Repository (to): {utils.get_repo_path(repo_config)}")
+    sources_display = ', '.join(f"wsl:{s}" if use_wsl else s for s in sources)
+    print(f"Sources (from): {sources_display}")
     if has_sync:
         sync_dests = [utils.RcloneSyncRunner.get_destination_id(d) for d in repo_config.get('sync-to', [])]
         print(f"Sync destinations: {', '.join(sync_dests)}")
@@ -407,48 +420,87 @@ def run_backup_job(
     # Track errors per source
     backup_errors: List[str] = []
 
-    for source in sources:
-        # Check if source path exists before trying to back it up
-        if not os.path.exists(source):
-            error_msg = f"Source path does not exist: {source}"
-            logging.error(f"[restic] {error_msg}")
-            backup_errors.append(error_msg)
-            continue
-
-        # 2. Create Backup
-        print(f"[restic] Backing up {source}...")
-        backup_cmd = build_backup_command(repo_config, source)
-
-        success, stdout, stderr, _ = runner.run(
-            backup_cmd,
-            repo_config=repo_config,
-            dry_run=dry_run,
-            capture_output=not scheduled  # Show progress in interactive mode
-        )
-
-        if not success:
-            # Check for partial success (exit code 3 = some files couldn't be read)
-            if "incomplete" in stderr.lower() or "warning" in stderr.lower():
-                print(f"[restic] Backup completed with warnings for {source}")
-                print(f"       {stderr.strip()}")
-            else:
-                error_msg = f"Backup failed for {source}: {stderr}"
+    # Skip backup sources if requested (prune-only mode)
+    if skip_backup:
+        print(f"[info] Skipping backup (--prune only, backup interval not elapsed)")
+    else:
+        for source in sources:
+            # Check if source path exists before trying to back it up
+            # (skip check for WSL - Linux paths can't be validated from Windows)
+            if not use_wsl and not os.path.exists(source):
+                error_msg = f"Source path does not exist: {source}"
                 logging.error(f"[restic] {error_msg}")
                 backup_errors.append(error_msg)
-        else:
-            print(f"[restic] Backup complete for {source}")
+                continue
 
-            # Show snapshot summary
-            if not dry_run:
-                summary = get_snapshot_summary(runner, repo_config)
-                if summary:
-                    print(f"       Snapshot: {summary['short_id']}")
-                    print(f"       Time: {summary['time']}")
+            # 2. Create Backup
+            print(f"[restic] Backing up {source}...")
+            backup_cmd = build_backup_command(repo_config, source)
+
+            success, stdout, stderr, _ = runner.run(
+                backup_cmd,
+                repo_config=repo_config,
+                dry_run=dry_run,
+                capture_output=not scheduled  # Show progress in interactive mode
+            )
+
+            if not success:
+                # Check for partial success (exit code 3 = some files couldn't be read)
+                if "incomplete" in stderr.lower() or "warning" in stderr.lower():
+                    print(f"[restic] Backup completed with warnings for {source}")
+                    print(f"       {stderr.strip()}")
+                    # Record partial success
+                    if not dry_run:
+                        summary = get_snapshot_summary(runner, repo_config)
+                        utils.update_backup_status(
+                            repo_name, source, success=True,
+                            error=f"Completed with warnings: {stderr.strip()[:200]}",
+                            snapshot_id=summary.get('short_id') if summary else None
+                        )
+                else:
+                    error_msg = f"Backup failed for {source}: {stderr}"
+                    logging.error(f"[restic] {error_msg}")
+                    backup_errors.append(error_msg)
+                    # Record failure
+                    if not dry_run:
+                        utils.update_backup_status(repo_name, source, success=False, error=stderr.strip()[:500])
+            else:
+                print(f"[restic] Backup complete for {source}")
+
+                # Show snapshot summary
+                if not dry_run:
+                    summary = get_snapshot_summary(runner, repo_config)
+                    if summary:
+                        print(f"       Snapshot: {summary['short_id']}")
+                        print(f"       Time: {summary['time']}")
+                        # Record success
+                        utils.update_backup_status(
+                            repo_name, source, success=True,
+                            snapshot_id=summary.get('short_id')
+                    )
 
     # 3. Apply retention policy (forget/prune) if configured
-    forget_cmd = build_forget_command(repo_config, prune=do_prune)
+    # Determine if we should prune: either --prune flag or auto-prune interval elapsed
+    should_auto_prune, elapsed_seconds, interval_seconds = utils.should_prune(repo_config)
+    will_prune = do_prune or should_auto_prune
+
+    # Log prune decision
+    if interval_seconds == 0:
+        logging.debug(f"[prune] Auto-prune disabled for {repo_name}")
+    elif do_prune:
+        print(f"[prune] Pruning (--prune flag)")
+    elif should_auto_prune:
+        if elapsed_seconds is None:
+            print(f"[prune] Auto-pruning (never pruned before)")
+        else:
+            print(f"[prune] Auto-pruning (last prune: {utils.format_duration(elapsed_seconds)} ago)")
+    elif elapsed_seconds is not None:
+        remaining = interval_seconds - elapsed_seconds
+        print(f"[prune] Skipping prune (last: {utils.format_duration(elapsed_seconds)} ago, next in ~{utils.format_duration(remaining)})")
+
+    forget_cmd = build_forget_command(repo_config, prune=will_prune)
     if forget_cmd and not backup_errors:
-        action = "Applying retention policy" + (" and pruning" if do_prune else "")
+        action = "Applying retention policy" + (" and pruning" if will_prune else "")
         print(f"[restic] {action}...")
 
         success, stdout, stderr, _ = runner.run(
@@ -460,8 +512,13 @@ def run_backup_job(
 
         if not success:
             print(f"[restic] Warning: Retention policy failed: {stderr}")
+            if will_prune:
+                utils.update_prune_status(repo_name, success=False, error=stderr)
         else:
             print(f"[restic] Retention policy applied")
+            # Update prune status if we actually pruned
+            if will_prune and not dry_run:
+                utils.update_prune_status(repo_name, success=True)
 
     # 4. Sync to cloud if configured
     sync_success = True
@@ -471,6 +528,7 @@ def run_backup_job(
     # Summarize results for this repo
     backup_success = len(backup_errors) == 0 and sync_success
 
+    elapsed = time.time() - start_time
     if backup_success:
         print(f"\n[OK] {repo_name} complete")
     else:
@@ -481,6 +539,7 @@ def run_backup_job(
                 print(f"    - {err}")
         if not sync_success:
             print(f"  Cloud sync failed")
+    print(f"[time] Total time: {utils.format_duration(int(elapsed))}")
 
     return backup_success
 
@@ -503,6 +562,8 @@ def sync_from_sources(repo_config: Dict[str, Any], dry_run: bool = False) -> boo
 
     all_success = True
 
+    repo_name = repo_config.get('name', 'unknown')
+
     for sync_config in sync_sources:
         sync_type = sync_config.get('type', 'rclone')
         source = sync_config.get('source', '')
@@ -510,11 +571,13 @@ def sync_from_sources(repo_config: Dict[str, Any], dry_run: bool = False) -> boo
 
         if not source or not destination:
             print(f"[sync-from] ERROR: Missing source or destination in sync-from config")
+            utils.update_sync_from_status(repo_name, source or 'unknown', destination or 'unknown', success=False, error="Missing source or destination")
             all_success = False
             continue
 
         if sync_type != 'rclone':
             print(f"[sync-from] ERROR: Unsupported sync type '{sync_type}' (only 'rclone' supported)")
+            utils.update_sync_from_status(repo_name, source, destination, success=False, error=f"Unsupported sync type: {sync_type}")
             all_success = False
             continue
 
@@ -546,15 +609,22 @@ def sync_from_sources(repo_config: Dict[str, Any], dry_run: bool = False) -> boo
 
             if result.returncode == 0:
                 print(f"[sync-from] Sync complete: {source} -> {destination}")
+                utils.update_sync_from_status(repo_name, source, destination, success=True)
             else:
-                print(f"[sync-from] ERROR: rclone sync failed with exit code {result.returncode}")
+                error_msg = f"rclone sync failed with exit code {result.returncode}"
+                print(f"[sync-from] ERROR: {error_msg}")
+                utils.update_sync_from_status(repo_name, source, destination, success=False, error=error_msg)
                 all_success = False
 
         except FileNotFoundError:
-            print(f"[sync-from] ERROR: rclone not found. Please install rclone.")
+            error_msg = "rclone not found. Please install rclone."
+            print(f"[sync-from] ERROR: {error_msg}")
+            utils.update_sync_from_status(repo_name, source, destination, success=False, error=error_msg)
             all_success = False
         except Exception as e:
-            print(f"[sync-from] ERROR: {e}")
+            error_msg = str(e)
+            print(f"[sync-from] ERROR: {error_msg}")
+            utils.update_sync_from_status(repo_name, source, destination, success=False, error=error_msg)
             all_success = False
 
     return all_success
@@ -645,6 +715,13 @@ def sync_to_cloud(
             print(f"[sync] ERROR syncing to {dest_id}: {error}")
             all_success = False
 
+            # Run diagnostics for rclone failures (in interactive mode)
+            if not scheduled and dest_id.startswith('rclone:'):
+                print(f"\n[sync] Running diagnostics for {dest_id}...")
+                diag_lines = utils.diagnose_rclone_issues(dest_id)
+                for line in diag_lines:
+                    print(line)
+
     return all_success
 
 
@@ -677,9 +754,11 @@ def main():
     parser.add_argument("--no-elevation", action="store_true",
                         help="Skip admin elevation check (VSS won't work without admin on Windows)")
     parser.add_argument("--register", action="store_true", help="Register scheduled task only (no backup)")
+    parser.add_argument("--no-register", action="store_true",
+                        help="Skip auto-registration of scheduled task (still runs with elevation)")
     parser.add_argument("--scheduled", action="store_true",
                         help="Script is being run by scheduler (skip registration checks)")
-    parser.add_argument("--prune", action="store_true", help="Run forget --prune after backup")
+    parser.add_argument("--prune", action="store_true", help="Force prune now (skips backup if interval not elapsed)")
     parser.add_argument("--repo", type=str, default=None,
                         help="Comma-separated list of repo names to backup now (default: all repos)")
     parser.add_argument("--skip-preflight", action="store_true",
@@ -757,7 +836,7 @@ def main():
         sys.exit(0 if success else 1)
 
     # Auto-register if not already registered (only when running as admin on Windows)
-    if sys.platform == "win32" and utils.is_admin() and not args.scheduled and not utils.is_task_registered(TASK_NAME):
+    if sys.platform == "win32" and utils.is_admin() and not args.scheduled and not args.no_register and not utils.is_task_registered(TASK_NAME):
         logging.info("Task not registered. Auto-registering scheduled task...")
         if register_backup_task(config):
             logging.info("Auto-registration complete. Continuing with backup...")
@@ -768,17 +847,36 @@ def main():
     overall_success = True
     failed_repos: List[str] = []
     successful_repos: List[str] = []
+    skipped_repos: List[str] = []
 
     for repo in config.get('repositories', []):
         repo_name = repo.get('name', 'unknown')
+
+        # Check if backup interval has elapsed (unless --force)
+        # Queries restic directly for latest snapshot time
+        do_backup, elapsed_seconds, interval_seconds = utils.should_backup(runner, repo)
+        skip_backup_this_repo = False
+
+        if not do_backup and not args.force:
+            # If --prune was specified, still process the repo but skip the backup part
+            if args.prune:
+                skip_backup_this_repo = True
+            else:
+                remaining = interval_seconds - elapsed_seconds if elapsed_seconds else 0
+                print(f"[skip] {repo_name}: backup interval not elapsed (last: {utils.format_duration(elapsed_seconds)} ago, next in ~{utils.format_duration(remaining)})")
+                skipped_repos.append(repo_name)
+                continue
 
         backup_success = run_backup_job(
             runner, repo,
             scheduled=args.scheduled,
             dry_run=args.dry_run,
             do_prune=args.prune,
-            force_sync=args.force
+            force_sync=args.force,
+            skip_backup=skip_backup_this_repo
         )
+
+        # Note: No need to update backup status - we query restic directly for snapshot times
 
         if backup_success:
             successful_repos.append(repo_name)
@@ -792,6 +890,8 @@ def main():
     print(f"{'='*60}")
     if successful_repos:
         print(f"Successful: {', '.join(successful_repos)}")
+    if skipped_repos:
+        print(f"Skipped (interval): {', '.join(skipped_repos)}")
     if failed_repos:
         print(f"Failed: {', '.join(failed_repos)}")
     print(f"{'='*60}")
