@@ -1,0 +1,171 @@
+# Restic Helpers Configuration Template
+# Copy this file to restic-helpers.yaml and customize for your setup
+#
+# For password management:
+#   1. Set password directly: password: "your-password"
+#   2. Use environment variable: password_env: "MY_PASSWORD_VAR"
+#   3. Use .env file: Create .env or .env.local with RESTIC_PASSWORD_MYREPO=...
+#   4. Use password file: password_file: "/path/to/password-file"
+#   5. Use password command: password_command: "pass show backup/restic"
+
+# Global settings for scheduled tasks and health monitoring
+settings:
+  # How often restic-start-backups.py runs (Windows Task Scheduler)
+  # Default: 15 minutes
+  # backup_interval_minutes: 15
+
+  # How often restic-health-check.py runs (Windows Task Scheduler)
+  # Default: 180 minutes (3 hours)
+  # health_check_interval_minutes: 180
+
+  # Alert if no backup activity for this many minutes (repo is "stale")
+  # Default: 10080 minutes (7 days)
+  # health_check_stale_minutes: 10080
+
+  # Health check mode:
+  #   'all' - Warn only if ALL checked repos have no recent backups (default)
+  #   'any' - Warn if ANY checked repo has no recent backup
+  # health_check_mode: all
+
+repositories:
+  # Basic local repository example
+  - name: my-documents
+    repo: "C:/restic-repos/documents"
+    # Password can be set directly (not recommended for shared configs)
+    # password: "your-password"
+    # Or use environment variable (recommended)
+    password_env: "RESTIC_PASSWORD_MY_DOCUMENTS"
+
+    sources:
+      - "C:/Users/username/Documents"
+
+    # Exclude patterns (glob syntax)
+    exclude:
+      - "*.tmp"
+      - "*.temp"
+      - "Thumbs.db"
+      - ".DS_Store"
+
+    # Read additional exclude patterns from files
+    # Looks in both script directory and each source directory
+    exclude_file:
+      - ".gitignore"
+      - ".resticignore"
+
+    # Exclude directories containing these marker files
+    # exclude_if_present:
+    #   - ".nobackup"
+    #   - "CACHEDIR.TAG"
+
+    # Retention policy - applied after each backup via 'restic forget'
+    # All options are optional; specify only what you need
+    retention:
+      keep-last: 10         # Keep the last 10 snapshots
+      keep-hourly: 24       # Keep 1 snapshot per hour for 24 hours
+      keep-daily: 30        # Keep 1 snapshot per day for 30 days
+      keep-weekly: 12       # Keep 1 snapshot per week for 12 weeks
+      keep-monthly: 24      # Keep 1 snapshot per month for 24 months
+      # keep-yearly: 5      # Keep 1 snapshot per year for 5 years
+      # keep-within: 2d     # Keep all snapshots within 2 days
+      # keep-within-hourly: 1d  # Keep hourly for last day
+      # keep-within-daily: 7d   # Keep daily for last week
+
+    # Windows VSS (Volume Shadow Copy) - backs up locked files
+    # Requires Administrator privileges
+    use-vss: true
+
+    # Optional: Add tags to all snapshots from this repo
+    # tags:
+    #   - documents
+    #   - important
+
+  # Repository with cloud sync to OneDrive
+  - name: mysrc-backup
+    repo: "C:/restic-repos/mysrc"
+    password_env: "RESTIC_PASSWORD_MYSRC"
+
+    sources:
+      - "C:/Users/username/mysrc"
+
+    exclude:
+      - "node_modules/"
+      - ".git/objects/"
+      - "__pycache__/"
+      - "*.pyc"
+      - ".venv/"
+      - "venv/"
+      - "target/"
+      - "build/"
+      - "dist/"
+
+    exclude_file:
+      - ".gitignore"
+      - ".backup-ignore"
+
+    retention:
+      keep-last: 100
+      keep-hourly: 72
+      keep-daily: 30
+      keep-weekly: 12
+      keep-monthly: 24
+
+    use-vss: true
+
+    # Sync repository to cloud after backup using rclone
+    # Requires: rclone configured with the remote
+    sync-to:
+      # OneDrive via rclone
+      - type: rclone
+        remote-path: "onedrive:Backups/restic-mysrc"
+        interval: 60m  # Sync at most every 60 minutes
+        # Optional: extra rclone arguments
+        # sync-args:
+        #   - "--bwlimit=10M"
+        #   - "--transfers=4"
+
+  # Direct cloud repository (no local copy)
+  # Repository is stored directly on cloud via rclone backend
+  # - name: cloud-direct
+  #   repo: "rclone:onedrive:Backups/restic-direct"
+  #   password_env: "RESTIC_PASSWORD_CLOUD"
+  #
+  #   sources:
+  #     - "C:/Users/username/ImportantData"
+  #
+  #   retention:
+  #     keep-last: 50
+  #     keep-daily: 30
+
+  # Repository with sync-from (e.g., NAS -> local before backup)
+  # Useful for backing up network shares
+  # - name: nas-backup
+  #   repo: "C:/restic-repos/nas"
+  #   password_env: "RESTIC_PASSWORD_NAS"
+  #
+  #   sources:
+  #     - "C:/Users/username/nas-local"
+  #
+  #   # Pre-backup sync: copy from NAS to local before backup
+  #   # This runs BEFORE restic backup
+  #   sync-from:
+  #     - type: rclone
+  #       source: "//nas-server/shared/documents"
+  #       destination: "C:/Users/username/nas-local"
+  #       # Optional: extra rclone arguments
+  #       # sync-args:
+  #       #   - "--exclude=*.tmp"
+  #
+  #   retention:
+  #     keep-last: 50
+  #     keep-daily: 30
+  #
+  #   # Then sync to cloud after backup
+  #   sync-to:
+  #     - type: rclone
+  #       remote-path: "onedrive:Backups/nas-backup"
+  #       interval: 120m
+
+# Example .env.local file (create in same directory as scripts):
+# RESTIC_PASSWORD_MY_DOCUMENTS=your-secure-password
+# RESTIC_PASSWORD_MYSRC=another-secure-password
+# RESTIC_PASSWORD_NAS=yet-another-password
