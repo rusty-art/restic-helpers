@@ -101,33 +101,28 @@ def match_aggregated_dir(path: str) -> Optional[str]:
     return None
 
 
-def format_size(size_bytes: int) -> str:
-    """Format size in bytes to human readable string."""
-    if size_bytes >= 1024 * 1024 * 1024:
-        return f"{size_bytes / (1024*1024*1024):.2f} GB"
-    elif size_bytes >= 1024 * 1024:
-        return f"{size_bytes / (1024*1024):.2f} MB"
-    elif size_bytes >= 1024:
-        return f"{size_bytes / 1024:.2f} KB"
-    else:
-        return f"{size_bytes} B"
+# Use format_size from restic_utils to avoid duplication
+format_size = utils.format_size
 
 
 def get_repository_size(
     runner: utils.ResticRunner,
     repo_config: Dict[str, Any]
 ) -> Optional[int]:
-    """Get total repository disk size in bytes using restic stats --json.
+    """Get actual on-disk repository size in bytes using restic stats --mode raw-data.
+
+    Uses raw-data mode to get the actual deduplicated size stored on disk,
+    not the cumulative size across all snapshots (which can be misleading).
 
     Args:
         runner: ResticRunner instance
         repo_config: Repository configuration dict
 
     Returns:
-        Total size in bytes, or None if unavailable.
+        Total on-disk size in bytes, or None if unavailable.
     """
     success, stdout, stderr, _ = runner.run(
-        ["stats", "--json"],
+        ["stats", "--json", "--mode", "raw-data"],
         repo_config=repo_config
     )
 
@@ -357,11 +352,6 @@ def show_recent_changes(
 
     # Get and display repository size
     repo_size = get_repository_size(runner, repo_config)
-    if repo_size is not None:
-        print(f"\n[{repo_name}] Repository: {repo_path}")
-        print(f"  Disk Usage: {format_size(repo_size)}")
-    else:
-        print(f"\n[{repo_name}] Repository: {repo_path}")
 
     # Get recent snapshots
     success, stdout, stderr, _ = runner.run(
@@ -370,18 +360,35 @@ def show_recent_changes(
     )
 
     if not success or not stdout.strip():
-        print(f"  Could not get snapshots for diff")
+        print(f"\n[{repo_name}] Could not get snapshots for diff")
         return repo_size
 
     try:
         snapshots = json.loads(stdout)
         if not snapshots:
-            print(f"[{repo_name}] No snapshots found")
+            print(f"\n[{repo_name}] No snapshots found")
             return
 
+        # Sort snapshots newest first (by time descending)
+        def snap_timestamp(snap):
+            """Convert snapshot time to Unix timestamp for reliable sorting."""
+            time_str = snap.get('time', '')
+            try:
+                if time_str.endswith('Z'):
+                    return datetime.fromisoformat(time_str.replace('Z', '+00:00')).timestamp()
+                return datetime.fromisoformat(time_str).timestamp()
+            except (ValueError, TypeError):
+                return 0
+        snapshots.sort(key=snap_timestamp, reverse=True)
+
         total_count = len(snapshots)
-        print(f"\n[{repo_name}] Latest Snapshots (showing {total_count}):")
-        print("-" * 60)
+        # Print header with separator line FIRST
+        print(f"\n{'─' * 60}")
+        print(f"[{repo_name}] {repo_path}")
+        if repo_size is not None:
+            print(f"  Disk Usage: {format_size(repo_size)}")
+        print(f"  Latest {total_count} Snapshots:")
+        print(f"{'─' * 60}")
 
         # Show each snapshot with optional diff to previous
         for i, snap in enumerate(snapshots):
@@ -406,68 +413,88 @@ def show_recent_changes(
                 )
 
                 if success_diff and diff_stdout.strip():
-                    # Parse diff output
+                    # First pass: count all changes
                     total_counts = {'added': 0, 'removed': 0, 'modified': 0}
-                    files_shown = 0
-                    truncated = False
-                    current_agg_dir = None
-                    agg_counts = {'added': 0, 'removed': 0, 'modified': 0}
-
-                    def print_agg_summary(agg_dir, counts):
-                        """Print aggregated summary for a directory."""
-                        if sum(counts.values()) > 0:
-                            symbols = {'added': '+', 'modified': 'M', 'removed': '-'}
-                            summary = ', '.join(f"{symbols[k]}{v}" for k, v in counts.items() if v)
-                            print(f"      * {agg_dir}/* ({summary})")
-
-                    print("    Changes:")
+                    parsed_changes = []
                     for line in diff_stdout.strip().split('\n'):
                         parsed = parse_restic_diff_line(line)
-                        if not parsed:
-                            continue
+                        if parsed:
+                            change_type, fpath = parsed
+                            total_counts[change_type] += 1
+                            parsed_changes.append((change_type, fpath))
 
-                        change_type, fpath = parsed
-                        total_counts[change_type] += 1
-
-                        # Skip printing if truncated (but keep counting)
-                        if truncated:
-                            continue
-
-                        agg_dir = match_aggregated_dir(fpath)
-                        if agg_dir:
-                            # Handle aggregated directory
-                            if current_agg_dir and current_agg_dir != agg_dir:
-                                print_agg_summary(current_agg_dir, agg_counts)
-                                agg_counts = {'added': 0, 'removed': 0, 'modified': 0}
-                            current_agg_dir = agg_dir
-                            agg_counts[change_type] += 1
-                        else:
-                            # Non-aggregated file
-                            if current_agg_dir:
-                                print_agg_summary(current_agg_dir, agg_counts)
-                                current_agg_dir = None
-                                agg_counts = {'added': 0, 'removed': 0, 'modified': 0}
-
-                            if files_shown < max_files:
-                                symbol = {'+': '+', '-': '-', 'M': 'M', 'added': '+', 'removed': '-', 'modified': 'M'}
-                                print(f"      {symbol.get(change_type, '?')} {fpath}")
-                                files_shown += 1
-                            else:
-                                truncated = True
-
-                    # Print any remaining aggregated summary
-                    if current_agg_dir and not truncated:
-                        print_agg_summary(current_agg_dir, agg_counts)
-
-                    if truncated:
-                        print(f"      ... (truncated after {max_files} files)")
-
-                    # Print total summary
+                    # Only print if we have actual changes
                     if sum(total_counts.values()) > 0:
+                        print("    Changes:")
+                        files_shown = 0
+                        truncated = False
+                        current_agg_dir = None
+                        agg_counts = {'added': 0, 'removed': 0, 'modified': 0}
+
+                        def print_agg_summary(agg_dir, counts):
+                            """Print aggregated summary for a directory."""
+                            if sum(counts.values()) > 0:
+                                symbols = {'added': '+', 'modified': 'M', 'removed': '-'}
+                                summary = ', '.join(f"{symbols[k]}{v}" for k, v in counts.items() if v)
+                                print(f"      * {agg_dir}/* ({summary})")
+
+                        for change_type, fpath in parsed_changes:
+                            # Skip printing if truncated (but keep counting)
+                            if truncated:
+                                continue
+
+                            agg_dir = match_aggregated_dir(fpath)
+                            if agg_dir:
+                                # Handle aggregated directory
+                                if current_agg_dir and current_agg_dir != agg_dir:
+                                    print_agg_summary(current_agg_dir, agg_counts)
+                                    agg_counts = {'added': 0, 'removed': 0, 'modified': 0}
+                                current_agg_dir = agg_dir
+                                agg_counts[change_type] += 1
+                            else:
+                                # Non-aggregated file
+                                if current_agg_dir:
+                                    print_agg_summary(current_agg_dir, agg_counts)
+                                    current_agg_dir = None
+                                    agg_counts = {'added': 0, 'removed': 0, 'modified': 0}
+
+                                if files_shown < max_files:
+                                    symbol = {'added': '+', 'removed': '-', 'modified': 'M'}
+                                    print(f"      {symbol.get(change_type, '?')} {fpath}")
+                                    files_shown += 1
+                                else:
+                                    truncated = True
+
+                        # Print any remaining aggregated summary
+                        if current_agg_dir and not truncated:
+                            print_agg_summary(current_agg_dir, agg_counts)
+
+                        if truncated:
+                            print(f"      ... (truncated after {max_files} files)")
+
                         summary = f"added {total_counts['added']}, modified {total_counts['modified']}, removed {total_counts['removed']}"
                         print(f"    Total: {summary}")
+                    else:
+                        print("    No changes")
                 else:
-                    print("    Changes: (no changes)")
+                    print("    No changes")
+            else:
+                # Oldest snapshot shown - no previous to compare
+                # Try to get file count for this snapshot (useful for initial backup)
+                success_ls, ls_stdout, _, _ = runner.run(
+                    ["ls", "--json", snap_id],
+                    repo_config=repo_config,
+                    capture_output=True
+                )
+                if success_ls and ls_stdout.strip():
+                    # Count non-directory entries
+                    file_count = sum(1 for line in ls_stdout.strip().split('\n')
+                                    if line.strip() and '"type":"file"' in line)
+                    dir_count = sum(1 for line in ls_stdout.strip().split('\n')
+                                   if line.strip() and '"type":"dir"' in line)
+                    print(f"    (oldest snapshot: {file_count} files, {dir_count} dirs)")
+                else:
+                    print("    (oldest snapshot shown)")
 
             print()
 

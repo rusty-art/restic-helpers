@@ -417,6 +417,12 @@ def run_backup_job(
         print(f"[ERROR] Skipping {repo_name} due to repository error.")
         return False
 
+    # 2. Check if repository is locked by another process
+    is_locked, lock_count = runner.is_repo_locked(repo_config)
+    if is_locked:
+        print(f"[skip] Repository is locked ({lock_count} active lock(s)) - another backup may be running")
+        return True  # Return True so it's not counted as a failure
+
     # Track errors per source
     backup_errors: List[str] = []
 

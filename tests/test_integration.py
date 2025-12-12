@@ -241,22 +241,33 @@ class TestHealthCheckFunctions:
 class TestFindFilesFunctions:
     """Test find files helper functions."""
 
-    def test_parse_duration_valid_formats(self):
-        """Test parsing various duration formats."""
-        # Days
-        assert restic_find.parse_duration("1d").days == 1
-        assert restic_find.parse_duration("30d").days == 30
+    def test_parse_snapshot_time(self):
+        """Test parsing snapshot time strings to timestamps."""
+        # Zulu time
+        ts1 = restic_find.parse_snapshot_time("2025-01-15T10:30:00Z")
+        assert ts1 > 0
 
-        # Hours
-        assert restic_find.parse_duration("1h").total_seconds() == 3600
-        assert restic_find.parse_duration("48h").total_seconds() == 48 * 3600
+        # With timezone
+        ts2 = restic_find.parse_snapshot_time("2025-01-15T10:30:00+11:00")
+        assert ts2 > 0
 
-        # Minutes
-        assert restic_find.parse_duration("15m").total_seconds() == 15 * 60
-        assert restic_find.parse_duration("120m").total_seconds() == 120 * 60
+        # Empty string
+        ts3 = restic_find.parse_snapshot_time("")
+        assert ts3 == 0
 
-        # Plain numbers (interpreted as days)
-        assert restic_find.parse_duration("7").days == 7
+        # Invalid string
+        ts4 = restic_find.parse_snapshot_time("invalid")
+        assert ts4 == 0
+
+    def test_format_time(self):
+        """Test formatting time strings for display."""
+        # Zulu time
+        formatted = restic_find.format_time("2025-01-15T10:30:00Z")
+        assert "2025-01-15" in formatted
+
+        # Empty
+        formatted_empty = restic_find.format_time("")
+        assert formatted_empty == "unknown"
 
 
 class TestSyncValidation:

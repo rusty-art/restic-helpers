@@ -91,25 +91,26 @@ class TestHealthCheckHelpers:
 
 
 class TestFindFilesHelpers:
-    def test_parse_duration_days(self):
-        """Test duration parsing for days."""
-        td = restic_find.parse_duration("7d")
-        assert td.days == 7
+    def test_parse_snapshot_time_zulu(self):
+        """Test snapshot time parsing for Zulu time."""
+        ts = restic_find.parse_snapshot_time("2025-01-15T10:30:00Z")
+        assert ts > 0
 
-    def test_parse_duration_hours(self):
-        """Test duration parsing for hours."""
-        td = restic_find.parse_duration("24h")
-        assert td.total_seconds() == 24 * 3600
+    def test_parse_snapshot_time_with_tz(self):
+        """Test snapshot time parsing with timezone offset."""
+        ts = restic_find.parse_snapshot_time("2025-01-15T10:30:00+11:00")
+        assert ts > 0
 
-    def test_parse_duration_minutes(self):
-        """Test duration parsing for minutes."""
-        td = restic_find.parse_duration("30m")
-        assert td.total_seconds() == 30 * 60
+    def test_parse_snapshot_time_empty(self):
+        """Test snapshot time parsing with empty string."""
+        ts = restic_find.parse_snapshot_time("")
+        assert ts == 0
 
-    def test_parse_duration_plain_number(self):
-        """Test duration parsing for plain number (days)."""
-        td = restic_find.parse_duration("7")
-        assert td.days == 7
+    def test_format_time(self):
+        """Test time formatting for display."""
+        formatted = restic_find.format_time("2025-01-15T10:30:00Z")
+        assert "2025-01-15" in formatted
+        assert ":" in formatted
 
 
 class TestRcloneSyncRunner:
@@ -179,6 +180,7 @@ class TestConfigValidation:
             'name', 'repo', 'password', 'password_env', 'password_file', 'password_command',
             'sources', 'exclude', 'exclude_file', 'exclude_if_present',
             'retention', 'use-vss', 'sync-from', 'sync-to', 'tags', 'one-file-system',
+            'backup-interval', 'prune-interval', 'wsl',
         }
         assert documented_fields == utils.VALID_REPO_FIELDS
 

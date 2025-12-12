@@ -19,6 +19,13 @@ Config field names:
     - retention - dict of keep-* options for forget
     - use-vss - enable Windows VSS snapshots
     - sync-to - list of sync destinations (type, interval, extra-args)
+    - sync-from - sync from cloud before backup (remote-path, local-path)
+    - backup-interval - minimum time between backups (e.g., '15m', '1h')
+    - prune-interval - time between auto-prune runs (e.g., '4w', default)
+    - wsl - run restic via WSL for this repo (boolean)
+    - tags - list of tags to apply to snapshots
+    - one-file-system - don't cross filesystem boundaries
+    - exclude_if_present - exclude dirs containing these files
 
 Password lookup order:
     1. yaml config: password field
@@ -91,12 +98,12 @@ def check_tool_available(tool_name: str) -> Tuple[bool, str]:
             )
             version = version_result.stdout.strip().split('\n')[0] if version_result.stdout else "unknown version"
             return True, version
-        except Exception:
+        except (subprocess.TimeoutExpired, subprocess.SubprocessError, OSError):
             return True, "version unknown"
 
     except FileNotFoundError:
         return False, f"'{tool_name}' not found in PATH"
-    except Exception as e:
+    except (subprocess.SubprocessError, OSError) as e:
         return False, str(e)
 
 
@@ -549,11 +556,24 @@ class ResticRunner:
 
         cmd_str = subprocess.list2cmdline(cmd)
 
+        # Build debug info with relevant environment variables (not password)
+        env_debug = []
+        if env:
+            if "RESTIC_REPOSITORY" in env:
+                env_debug.append(f"RESTIC_REPOSITORY={env['RESTIC_REPOSITORY']}")
+            if "RESTIC_PASSWORD" in env:
+                env_debug.append("RESTIC_PASSWORD=***")
+            if "RESTIC_PASSWORD_FILE" in env:
+                env_debug.append(f"RESTIC_PASSWORD_FILE={env['RESTIC_PASSWORD_FILE']}")
+            if "RESTIC_PASSWORD_COMMAND" in env:
+                env_debug.append(f"RESTIC_PASSWORD_COMMAND={env['RESTIC_PASSWORD_COMMAND']}")
+        env_str = " ".join(env_debug) + " " if env_debug else ""
+
         if dry_run:
-            logging.info(f"[DRY-RUN] Would execute: {cmd_str}")
+            logging.info(f"[DRY-RUN] Would execute: {env_str}{cmd_str}")
             return True, "", "", None
 
-        logging.debug(f"Executing: {cmd_str}")
+        logging.debug(f"Executing: {env_str}{cmd_str}")
 
         try:
             # CREATE_NO_WINDOW prevents console popup on Windows
@@ -597,7 +617,7 @@ class ResticRunner:
                 print("ERROR: 'restic' not found. Ensure restic is in your PATH.", file=sys.stderr)
                 self._restic_not_found_warned = True
             return False, "", "restic_not_found", None
-        except Exception as e:
+        except (subprocess.SubprocessError, OSError) as e:
             return False, "", str(e), None
 
     def get_password(self, repo_config: Dict[str, Any]) -> Tuple[Optional[str], str]:
@@ -710,7 +730,7 @@ class ResticRunner:
         # Simple fallback parser
         result = {}
         try:
-            with open(filepath, 'r') as f:
+            with open(filepath, 'r', encoding='utf-8') as f:
                 for line in f:
                     line = line.strip()
                     if not line or line.startswith('#') or '=' not in line:
@@ -722,8 +742,8 @@ class ResticRunner:
                     if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
                         value = value[1:-1]
                     result[key] = value
-        except Exception:
-            pass
+        except (IOError, OSError, UnicodeDecodeError) as e:
+            logging.warning(f"Could not parse env file {filepath}: {e}")
         return result
 
     def check_repo_exists(self, repo_config: Dict[str, Any]) -> Tuple[bool, str]:
@@ -746,6 +766,32 @@ class ResticRunner:
         else:
             return False, stderr.strip()
 
+    def is_repo_locked(self, repo_config: Dict[str, Any]) -> Tuple[bool, int]:
+        """Check if a repository has active locks.
+
+        Args:
+            repo_config: Repository configuration dict
+
+        Returns:
+            Tuple of (is_locked, lock_count)
+        """
+        success, stdout, stderr, _ = self.run(
+            ["list", "locks", "--json"],
+            repo_config=repo_config
+        )
+        if not success:
+            # If we can't check locks, assume not locked
+            return False, 0
+
+        try:
+            if stdout.strip():
+                locks = json.loads(stdout)
+                return len(locks) > 0, len(locks)
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+        return False, 0
+
 
 def format_timestamp_local(time_str: str) -> str:
     """Format an ISO timestamp to local time.
@@ -764,7 +810,7 @@ def format_timestamp_local(time_str: str) -> str:
             dt_utc = datetime.fromisoformat(time_str)
         dt_local = dt_utc.astimezone()
         return dt_local.strftime("%Y-%m-%d %H:%M:%S %z")
-    except Exception:
+    except (ValueError, TypeError, AttributeError):
         return time_str
 
 
@@ -783,7 +829,7 @@ def format_timestamp_utc(time_str: str) -> str:
         else:
             dt_utc = datetime.fromisoformat(time_str)
         return dt_utc.strftime("%Y-%m-%d %H:%M:%S") + "Z"
-    except Exception:
+    except (ValueError, TypeError, AttributeError):
         return time_str
 
 
@@ -822,7 +868,7 @@ def is_admin() -> bool:
     try:
         import ctypes
         return ctypes.windll.shell32.IsUserAnAdmin() != 0
-    except Exception:
+    except (AttributeError, OSError):
         return False
 
 
@@ -847,7 +893,7 @@ def is_task_registered(task_name: str) -> bool:
             creationflags=0x08000000  # CREATE_NO_WINDOW
         )
         return result.returncode == 0
-    except Exception:
+    except (FileNotFoundError, subprocess.SubprocessError, OSError):
         return False
 
 
@@ -903,7 +949,7 @@ def register_scheduled_task(
         else:
             print(f"Failed to register task: {result.stderr}")
             return False
-    except Exception as e:
+    except (FileNotFoundError, subprocess.SubprocessError, OSError) as e:
         print(f"Error registering task: {e}")
         return False
 
@@ -949,7 +995,7 @@ def unregister_scheduled_task(task_name: str) -> bool:
             print(f"Failed to unregister '{task_name}': {result.stderr.strip()}")
             return False
 
-    except Exception as e:
+    except (FileNotFoundError, subprocess.SubprocessError, OSError) as e:
         print(f"Error unregistering '{task_name}': {e}")
         return False
 
@@ -1002,7 +1048,7 @@ class RcloneSyncRunner:
                 logging.error("rclone not found. Install from https://rclone.org/downloads/")
                 self._warned_remotes.add('rclone')
             return False
-        except Exception as e:
+        except (subprocess.SubprocessError, OSError) as e:
             logging.error(f"Error checking rclone remotes: {e}")
             return False
 
@@ -1135,7 +1181,7 @@ class RcloneSyncRunner:
             return False, "Sync interrupted by user"
         except FileNotFoundError:
             return False, "rclone not found in PATH"
-        except Exception as e:
+        except (subprocess.SubprocessError, OSError) as e:
             return False, str(e)
 
 
@@ -1639,7 +1685,7 @@ $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
         )
         if result.returncode != 0:
             print(f"Toast failed: {result.stderr}")
-    except Exception as e:
+    except (FileNotFoundError, subprocess.SubprocessError, OSError) as e:
         print(f"Could not show notification: {e}")
         print(f"Title: {title}")
         print(f"Message: {message}")
@@ -1749,7 +1795,7 @@ def diagnose_rclone_issues(dest_id: str) -> List[str]:
     except subprocess.TimeoutExpired:
         diagnostics.append("  rclone: TIMEOUT running 'rclone version'")
         return diagnostics
-    except Exception as e:
+    except (subprocess.SubprocessError, OSError) as e:
         diagnostics.append(f"  rclone: ERROR - {e}")
         return diagnostics
 
@@ -1776,7 +1822,7 @@ def diagnose_rclone_issues(dest_id: str) -> List[str]:
     except subprocess.TimeoutExpired:
         diagnostics.append("  listremotes: TIMEOUT")
         return diagnostics
-    except Exception as e:
+    except (subprocess.SubprocessError, OSError) as e:
         diagnostics.append(f"  listremotes: ERROR - {e}")
         return diagnostics
 
@@ -1798,7 +1844,7 @@ def diagnose_rclone_issues(dest_id: str) -> List[str]:
                     diagnostics.append(f"    {line}")
     except subprocess.TimeoutExpired:
         diagnostics.append("  remote access: TIMEOUT (auth may have expired)")
-    except Exception as e:
+    except (subprocess.SubprocessError, OSError) as e:
         diagnostics.append(f"  remote access: ERROR - {e}")
 
     return diagnostics
