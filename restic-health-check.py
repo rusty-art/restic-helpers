@@ -784,7 +784,6 @@ def register_health_check_task(config: Dict[str, Any]) -> bool:
         task_name=TASK_NAME,
         script_path=script_path,
         interval_minutes=interval,
-        extra_args=["--scheduled"],
         run_elevated=False  # Health check doesn't need admin
     )
 
