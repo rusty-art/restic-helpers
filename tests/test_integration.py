@@ -57,12 +57,12 @@ class TestBackupCommandBuilding:
             'repo': 'C:/backup/repo',
             'sources': ['C:/Users/test/Documents']
         }
-        source = repo_config['sources'][0]
+        sources = repo_config['sources']
 
-        cmd = restic_start.build_backup_command(repo_config, source)
+        cmd = restic_start.build_backup_command(repo_config, sources)
 
         assert cmd[0] == 'backup'
-        assert source in cmd
+        assert sources[0] in cmd
 
     def test_build_backup_command_with_excludes(self):
         """Test backup command with exclude patterns."""
@@ -72,9 +72,9 @@ class TestBackupCommandBuilding:
             'sources': ['C:/Users/test/Documents'],
             'exclude': ['*.tmp', 'node_modules/', '__pycache__/']
         }
-        source = repo_config['sources'][0]
+        sources = repo_config['sources']
 
-        cmd = restic_start.build_backup_command(repo_config, source)
+        cmd = restic_start.build_backup_command(repo_config, sources)
 
         assert '--exclude' in cmd
         assert '*.tmp' in cmd
@@ -89,9 +89,9 @@ class TestBackupCommandBuilding:
             'sources': ['C:/Users/test/Documents'],
             'tags': ['important', 'daily']
         }
-        source = repo_config['sources'][0]
+        sources = repo_config['sources']
 
-        cmd = restic_start.build_backup_command(repo_config, source)
+        cmd = restic_start.build_backup_command(repo_config, sources)
 
         assert '--tag' in cmd
         assert 'important' in cmd
@@ -105,9 +105,9 @@ class TestBackupCommandBuilding:
             'sources': ['C:/Users/test/Documents'],
             'use-vss': True
         }
-        source = repo_config['sources'][0]
+        sources = repo_config['sources']
 
-        cmd = restic_start.build_backup_command(repo_config, source)
+        cmd = restic_start.build_backup_command(repo_config, sources)
 
         # VSS flag is only added on Windows
         if sys.platform == 'win32':

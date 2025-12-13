@@ -181,6 +181,7 @@ class TestConfigValidation:
             'sources', 'exclude', 'exclude_file', 'exclude_if_present',
             'retention', 'use-vss', 'sync-from', 'sync-to', 'tags', 'one-file-system',
             'backup-interval', 'prune-interval', 'wsl',
+            'skip-if-unchanged',  # Added for optimization feature
         }
         assert documented_fields == utils.VALID_REPO_FIELDS
 

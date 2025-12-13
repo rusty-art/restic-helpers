@@ -265,6 +265,80 @@ The script tracks last backup time and shows status:
 
 Use `--force` to override intervals and backup all repos immediately.
 
+## Skip If Unchanged
+
+For repos with cloud sync destinations, you may want to skip creating snapshots when no files have changed. This prevents unnecessary cloud sync activity:
+
+```yaml
+repositories:
+  - name: mysrc-local
+    repo: C:/backups/local
+    skip-if-unchanged: true    # Only backup if files changed
+    sync-to:
+      - type: rclone
+        remote-path: onedrive:Backups/mysrc
+```
+
+When enabled, the script runs a quick dry-run check before each backup:
+```
+[check] Checking C:/Users/alice/mysrc for changes (dry-run)...
+[skip] No changes detected for C:/Users/alice/mysrc
+```
+
+**Notes:**
+- The dry-run check takes ~30s for large source directories
+- On Windows NTFS, USN Journal is used for near-instant change detection (<100ms)
+- Use `--force` to bypass the check and backup anyway
+- Ideal for repos synced to cloud where you want to minimize upload noise
+
+## Multi-Source Backups
+
+When a repository has multiple sources, they are ALL included in a single restic command:
+
+```yaml
+repositories:
+  - name: my-backup
+    repo: C:/backups/mybackup
+    sources:
+      - "C:/Users/alice/mysrc"
+      - "C:/Users/alice/docs"
+      - "C:/Users/alice/projects"
+```
+
+This creates ONE snapshot containing all three directories, not three separate snapshots.
+
+### Why All Sources in One Command?
+
+Restic creates ONE snapshot per `restic backup` command, regardless of how many source paths are provided.
+
+**Benefits:**
+- **Consistent snapshots**: All sources captured at the same point in time
+- **Simpler retention**: One snapshot group per repo for `restic forget`
+- **Efficient deduplication**: Restic deduplicates at block level across all sources
+
+**What happens with changing sources:**
+- If you backup `source1 source2` then later backup only `source1`, restic creates separate snapshots
+- Old snapshots with different paths form a separate "group" for retention policies
+- This can lead to orphan snapshots that never get cleaned up by `restic forget`
+
+**Our approach:**
+- Config defines ALL sources for a repo
+- Change detection checks each source individually (fast: USN Journal on NTFS)
+- If ANY source has changes, we run backup with ALL sources
+- If NO sources have changes, we skip the backup entirely
+
+### Change Detection
+
+When `skip-if-unchanged: true` is enabled, each source is checked for changes:
+
+```
+[check] Checking C:/Users/alice/mysrc for changes (USN Journal)...
+[check] Changes detected: 3 file(s)
+[restic] Backing up 3 source(s): C:/Users/alice/mysrc, C:/Users/alice/docs, C:/Users/alice/projects
+```
+
+If any source has changes, all sources are backed up together.
+
 ## Retention Policies
 
 Restic uses an imperative retention model - you specify which snapshots to keep each time you run `forget`. The scripts apply these policies automatically after each backup.

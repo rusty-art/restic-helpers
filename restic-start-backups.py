@@ -218,20 +218,164 @@ def ensure_repository_exists(runner: utils.ResticRunner, repo_config: Dict[str, 
         return False
 
 
-def build_backup_command(
+# =============================================================================
+# Skip-if-unchanged helper functions
+# =============================================================================
+
+
+def check_source_changes_dry_run(
+    runner: utils.ResticRunner,
     repo_config: Dict[str, Any],
     source: str
+) -> Tuple[bool, Dict[str, Any]]:
+    """Check if source has changes using restic backup --dry-run.
+
+    Args:
+        runner: ResticRunner instance
+        repo_config: Repository configuration dict
+        source: Source path to check
+
+    Returns:
+        Tuple of (has_changes, stats_dict)
+        - has_changes: True if there are new/changed files
+        - stats_dict: Dict with files_new, files_changed, etc.
+    """
+    cmd = build_backup_command(repo_config, [source])  # Single source for checking
+    cmd.extend(["--dry-run", "--json"])
+
+    success, stdout, stderr, _ = runner.run(
+        cmd,
+        repo_config=repo_config,
+        capture_output=True
+    )
+
+    if not success:
+        # On error, assume changes exist to be safe
+        logging.debug(f"Dry-run check failed for {source}: {stderr}")
+        return True, {}
+
+    stats = utils.parse_backup_json_output(stdout)
+    has_changes = utils.backup_has_changes(stats)
+    return has_changes, stats
+
+
+def check_sources_for_changes(
+    runner: utils.ResticRunner,
+    repo_config: Dict[str, Any],
+    sources: List[str]
+) -> bool:
+    """Check if ANY source has changes. Returns True if backup is needed.
+
+    Uses fast path: if any source already has cached has_changes=True, return immediately.
+    Only sources without cached changes are checked.
+
+    Args:
+        runner: ResticRunner instance
+        repo_config: Repository configuration dict
+        sources: List of source paths to check
+
+    Returns:
+        True if at least one source has changes, False if no changes in any source.
+    """
+    repo_name = repo_config['name']
+
+    # Fast path: check if any source already known to have changes
+    if utils.has_any_source_changes(repo_name, sources):
+        print(f"[check] Changes already detected in previous check")
+        return True
+
+    # Check sources that need checking (where has_changes is False or unknown)
+    sources_to_check = utils.get_sources_needing_check(repo_name, sources)
+
+    # Log if some sources are being skipped (already know they have changes)
+    skipped_count = len(sources) - len(sources_to_check)
+    if skipped_count > 0:
+        print(f"[check] {skipped_count} source(s) skipped (changes already detected)")
+
+    if not sources_to_check:
+        # All sources have fresh has_changes=True - backup is definitely needed
+        # (This path is actually handled by has_any_source_changes() above,
+        #  so we shouldn't reach here normally)
+        return True
+
+    for source in sources_to_check:
+        detection_method = utils.get_change_detection_method(repo_config, source)
+
+        if detection_method == 'usn':
+            # USN Journal check (fast, Windows NTFS only)
+            print(f"[check] Checking {source} for changes (USN Journal)...")
+            last_usn, last_journal_id = utils.get_last_usn_info(repo_name, source)
+
+            # Check if journal ID changed (journal was reset)
+            current_journal_id = utils.get_usn_journal_id(source[:2])  # Drive letter
+            if last_journal_id is not None and current_journal_id != last_journal_id:
+                print(f"[check] USN Journal was reset, assuming changes")
+                utils.update_source_check(repo_name, source, has_changes=True,
+                                          detection_method='usn',
+                                          last_usn=None, usn_journal_id=current_journal_id)
+                return True
+
+            has_changes, changed_files, new_usn = utils.check_usn_changes(source, since_usn=last_usn)
+            utils.update_source_check(repo_name, source, has_changes=has_changes,
+                                      detection_method='usn',
+                                      last_usn=new_usn, usn_journal_id=current_journal_id)
+
+            if has_changes:
+                if changed_files:
+                    print(f"[check] Changes detected: {len(changed_files)} file(s)")
+                return True
+        else:
+            # Dry-run check (slower, works everywhere)
+            print(f"[check] Checking {source} for changes (dry-run)...")
+            has_changes, _ = check_source_changes_dry_run(runner, repo_config, source)
+            utils.update_source_check(repo_name, source, has_changes=has_changes,
+                                      detection_method='dry-run')
+
+            if has_changes:
+                return True  # Short-circuit: found changes
+
+    return False  # No changes in any source
+
+
+def should_backup_fast(
+    repo_name: str,
+    sources: List[str],
+    interval_seconds: int,
+    tolerance: float = 0.05
+) -> Tuple[bool, Optional[int]]:
+    """Fast interval check using status file (no restic query).
+
+    Uses per-repo backup status and considers change checks across all sources.
+
+    Args:
+        repo_name: Name of the repository
+        sources: List of source paths (for change check lookup)
+        interval_seconds: Backup interval in seconds
+        tolerance: Fraction of interval to use as tolerance (default 5%)
+
+    Returns:
+        Tuple of (should_backup, elapsed_seconds)
+        - should_backup: True if interval has elapsed
+        - elapsed_seconds: Seconds since last backup/check, or None if not found
+    """
+    # Use the utils function which handles per-repo keys correctly
+    return utils.should_backup_per_repo(repo_name, interval_seconds, tolerance)
+
+
+def build_backup_command(
+    repo_config: Dict[str, Any],
+    sources: List[str]
 ) -> List[str]:
     """Build the restic backup command with all options.
 
     Args:
         repo_config: Repository configuration dict
-        source: Source path to back up
+        sources: List of source paths to back up (all included in one snapshot)
 
     Returns:
         List of command arguments (without 'restic' prefix)
     """
-    cmd = ["backup", source]
+    cmd = ["backup"] + sources  # ALL sources in one command = one snapshot
     use_wsl = repo_config.get('wsl', False)
 
     # Add exclude patterns
@@ -247,10 +391,12 @@ def build_backup_command(
         elif os.path.exists(exclude_file):
             cmd.extend(["--exclude-file", exclude_file])
         else:
-            # Also check in source directory
-            source_exclude = os.path.join(source, exclude_file)
-            if os.path.exists(source_exclude):
-                cmd.extend(["--exclude-file", source_exclude])
+            # Check in each source directory
+            for source in sources:
+                source_exclude = os.path.join(source, exclude_file)
+                if os.path.exists(source_exclude):
+                    cmd.extend(["--exclude-file", source_exclude])
+                    break  # Only include once
 
     # Add exclude-if-present (e.g., .nobackup files)
     for marker in repo_config.get('exclude_if_present', []):
@@ -373,7 +519,8 @@ def run_backup_job(
     dry_run: bool = False,
     do_prune: bool = False,
     force_sync: bool = False,
-    skip_backup: bool = False
+    skip_backup: bool = False,
+    force: bool = False
 ) -> bool:
     """Runs the backup for a single repository configuration.
 
@@ -385,6 +532,7 @@ def run_backup_job(
         do_prune: If True, run forget --prune after backup
         force_sync: If True, force sync regardless of interval
         skip_backup: If True, skip backup sources (for prune-only runs)
+        force: If True, bypass skip-if-unchanged checks
 
     Returns:
         True if backup (and cloud sync if configured) succeeded.
@@ -423,67 +571,127 @@ def run_backup_job(
         print(f"[skip] Repository is locked ({lock_count} active lock(s)) - another backup may be running")
         return True  # Return True so it's not counted as a failure
 
-    # Track errors per source
+    # Track backup state
     backup_errors: List[str] = []
+    skip_if_unchanged = repo_config.get('skip-if-unchanged', False)
+    backup_ran = False  # Did the backup create a snapshot? (vs skipped due to no changes)
 
     # Skip backup sources if requested (prune-only mode)
     if skip_backup:
         print(f"[info] Skipping backup (--prune only, backup interval not elapsed)")
     else:
+        # 1. Validate all source paths exist
+        valid_sources: List[str] = []
         for source in sources:
-            # Check if source path exists before trying to back it up
-            # (skip check for WSL - Linux paths can't be validated from Windows)
             if not use_wsl and not os.path.exists(source):
                 error_msg = f"Source path does not exist: {source}"
                 logging.error(f"[restic] {error_msg}")
                 backup_errors.append(error_msg)
-                continue
-
-            # 2. Create Backup
-            print(f"[restic] Backing up {source}...")
-            backup_cmd = build_backup_command(repo_config, source)
-
-            success, stdout, stderr, _ = runner.run(
-                backup_cmd,
-                repo_config=repo_config,
-                dry_run=dry_run,
-                capture_output=not scheduled  # Show progress in interactive mode
-            )
-
-            if not success:
-                # Check for partial success (exit code 3 = some files couldn't be read)
-                if "incomplete" in stderr.lower() or "warning" in stderr.lower():
-                    print(f"[restic] Backup completed with warnings for {source}")
-                    print(f"       {stderr.strip()}")
-                    # Record partial success
-                    if not dry_run:
-                        summary = get_snapshot_summary(runner, repo_config)
-                        utils.update_backup_status(
-                            repo_name, source, success=True,
-                            error=f"Completed with warnings: {stderr.strip()[:200]}",
-                            snapshot_id=summary.get('short_id') if summary else None
-                        )
-                else:
-                    error_msg = f"Backup failed for {source}: {stderr}"
-                    logging.error(f"[restic] {error_msg}")
-                    backup_errors.append(error_msg)
-                    # Record failure
-                    if not dry_run:
-                        utils.update_backup_status(repo_name, source, success=False, error=stderr.strip()[:500])
             else:
-                print(f"[restic] Backup complete for {source}")
+                valid_sources.append(source)
 
-                # Show snapshot summary
-                if not dry_run:
-                    summary = get_snapshot_summary(runner, repo_config)
-                    if summary:
-                        print(f"       Snapshot: {summary['short_id']}")
-                        print(f"       Time: {summary['time']}")
-                        # Record success
-                        utils.update_backup_status(
-                            repo_name, source, success=True,
-                            snapshot_id=summary.get('short_id')
+        if not valid_sources:
+            print(f"[ERROR] No valid source paths for {repo_name}")
+        else:
+            # Capture timestamp at start for consistent timestamps across updates
+            backup_timestamp = datetime.now(timezone.utc).isoformat()
+
+            # 2. Check for changes across ALL sources (if skip-if-unchanged enabled)
+            should_backup = True
+            if skip_if_unchanged and not dry_run and not force:
+                should_backup = check_sources_for_changes(runner, repo_config, valid_sources)
+                if not should_backup:
+                    print(f"[skip] No changes detected in any source")
+                    # Still update status - record that we checked and found no changes
+                    utils.update_backup_status(
+                        repo_name, success=True, skipped=True, timestamp=backup_timestamp
                     )
+                    utils.clear_change_flags(repo_name, valid_sources, timestamp=backup_timestamp)
+
+            # 3. Run ONE backup with ALL sources
+            if should_backup:
+                sources_display = ', '.join(valid_sources)
+                print(f"[restic] Backing up {len(valid_sources)} source(s): {sources_display}")
+                backup_cmd = build_backup_command(repo_config, valid_sources)
+
+                # Add --json flag when capturing output to get stats
+                capture_json = scheduled or skip_if_unchanged
+                if capture_json:
+                    backup_cmd.append("--json")
+
+                success, stdout, stderr, _ = runner.run(
+                    backup_cmd,
+                    repo_config=repo_config,
+                    dry_run=dry_run,
+                    capture_output=capture_json or (not scheduled)
+                )
+
+                # Parse stats from JSON output if available
+                backup_stats = {}
+                if capture_json and stdout:
+                    backup_stats = utils.parse_backup_json_output(stdout)
+
+                if not success:
+                    # Check for partial success (exit code 3 = some files couldn't be read)
+                    if "incomplete" in stderr.lower() or "warning" in stderr.lower():
+                        print(f"[restic] Backup completed with warnings")
+                        print(f"       {stderr.strip()}")
+                        backup_ran = True  # Partial success still creates a snapshot
+                        # Record partial success with stats (per-repo)
+                        if not dry_run:
+                            summary = get_snapshot_summary(runner, repo_config)
+                            utils.update_backup_status(
+                                repo_name, success=True,
+                                error=f"Completed with warnings: {stderr.strip()[:200]}",
+                                snapshot_id=summary.get('short_id') if summary else backup_stats.get('snapshot_id'),
+                                files_new=backup_stats.get('files_new'),
+                                files_changed=backup_stats.get('files_changed'),
+                                files_unmodified=backup_stats.get('files_unmodified'),
+                                data_added=backup_stats.get('data_added'),
+                                total_bytes_processed=backup_stats.get('total_bytes_processed'),
+                                timestamp=backup_timestamp
+                            )
+                            # Clear change flags - all sources are now backed up
+                            utils.clear_change_flags(repo_name, valid_sources, timestamp=backup_timestamp)
+                    else:
+                        error_msg = f"Backup failed: {stderr}"
+                        logging.error(f"[restic] {error_msg}")
+                        backup_errors.append(error_msg)
+                        # Record failure (per-repo)
+                        if not dry_run:
+                            utils.update_backup_status(repo_name, success=False, error=stderr.strip()[:500], timestamp=backup_timestamp)
+                else:
+                    print(f"[restic] Backup complete")
+                    backup_ran = True
+
+                    # Show snapshot summary
+                    if not dry_run:
+                        # Get snapshot ID from JSON stats or query restic
+                        snapshot_id = backup_stats.get('snapshot_id')
+                        if not snapshot_id:
+                            summary = get_snapshot_summary(runner, repo_config)
+                            if summary:
+                                snapshot_id = summary.get('short_id')
+                                print(f"       Snapshot: {summary['short_id']}")
+                                print(f"       Time: {summary['time']}")
+                        else:
+                            print(f"       Snapshot: {snapshot_id}")
+                            if backup_stats.get('files_new', 0) or backup_stats.get('files_changed', 0):
+                                print(f"       New: {backup_stats.get('files_new', 0)}, Changed: {backup_stats.get('files_changed', 0)}")
+
+                        # Record success with stats (per-repo, not per-source)
+                        utils.update_backup_status(
+                            repo_name, success=True,
+                            snapshot_id=snapshot_id,
+                            files_new=backup_stats.get('files_new'),
+                            files_changed=backup_stats.get('files_changed'),
+                            files_unmodified=backup_stats.get('files_unmodified'),
+                            data_added=backup_stats.get('data_added'),
+                            total_bytes_processed=backup_stats.get('total_bytes_processed'),
+                            timestamp=backup_timestamp
+                        )
+                        # Clear change flags - all sources are now backed up
+                        utils.clear_change_flags(repo_name, valid_sources, timestamp=backup_timestamp)
 
     # 3. Apply retention policy (forget/prune) if configured
     # Determine if we should prune: either --prune flag or auto-prune interval elapsed
@@ -505,7 +713,13 @@ def run_backup_job(
         print(f"[prune] Skipping prune (last: {utils.format_duration(elapsed_seconds)} ago, next in ~{utils.format_duration(remaining)})")
 
     forget_cmd = build_forget_command(repo_config, prune=will_prune)
-    if forget_cmd and not backup_errors:
+
+    # Skip retention if backup was skipped (no new snapshot created)
+    skip_retention = skip_if_unchanged and not backup_ran
+    if skip_retention and forget_cmd:
+        logging.debug(f"[retention] Skipping retention - no new snapshot (source unchanged)")
+
+    if forget_cmd and not backup_errors and not skip_retention:
         action = "Applying retention policy" + (" and pruning" if will_prune else "")
         print(f"[restic] {action}...")
 
@@ -770,7 +984,7 @@ def main():
     parser.add_argument("--skip-preflight", action="store_true",
                         help="Skip pre-flight validation checks (not recommended)")
     parser.add_argument("--force", action="store_true",
-                        help="Force sync even if interval hasn't elapsed")
+                        help="Force backup: bypass interval check, skip-if-unchanged, and sync intervals")
     parser.add_argument("--log-level", default="INFO",
                         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
                         help="Set logging level (default: INFO)")
@@ -857,10 +1071,21 @@ def main():
 
     for repo in config.get('repositories', []):
         repo_name = repo.get('name', 'unknown')
+        sources = repo.get('sources', [])
 
         # Check if backup interval has elapsed (unless --force)
-        # Queries restic directly for latest snapshot time
-        do_backup, elapsed_seconds, interval_seconds = utils.should_backup(runner, repo)
+        # Try fast status file check first, fall back to restic query if needed
+        interval_str = repo.get('backup-interval', '')
+        interval_seconds = utils.parse_interval(interval_str, default_seconds=0)
+
+        # Fast check using status file (per-repo, considers all sources)
+        do_backup, elapsed_seconds = should_backup_fast(repo_name, sources, interval_seconds)
+
+        # If fast check returns None for elapsed, fall back to restic query
+        if elapsed_seconds is None and interval_seconds > 0:
+            # No status data - need to query restic
+            do_backup, elapsed_seconds, interval_seconds = utils.should_backup(runner, repo)
+
         skip_backup_this_repo = False
 
         if not do_backup and not args.force:
@@ -879,7 +1104,8 @@ def main():
             dry_run=args.dry_run,
             do_prune=args.prune,
             force_sync=args.force,
-            skip_backup=skip_backup_this_repo
+            skip_backup=skip_backup_this_repo,
+            force=args.force
         )
 
         # Note: No need to update backup status - we query restic directly for snapshot times

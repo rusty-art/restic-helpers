@@ -42,6 +42,7 @@ Password lookup order:
 import os
 import sys
 import subprocess
+import platform
 import logging
 import yaml
 import re
@@ -57,6 +58,7 @@ RESTIC_EXE = "restic"
 RCLONE_EXE = "rclone"
 CONFIG_FILE = os.path.join(SCRIPT_DIR, "restic-helpers.yaml")
 STATUS_FILE = os.path.join(Path.home(), ".restic-helpers-status.json")
+TOOL_CACHE_TTL_HOURS = 24  # How long to cache tool availability checks
 
 
 def check_tool_available(tool_name: str) -> Tuple[bool, str]:
@@ -105,6 +107,69 @@ def check_tool_available(tool_name: str) -> Tuple[bool, str]:
         return False, f"'{tool_name}' not found in PATH"
     except (subprocess.SubprocessError, OSError) as e:
         return False, str(e)
+
+
+def get_cached_tool_info(tool_name: str) -> Optional[Dict[str, Any]]:
+    """Get cached tool availability info from status file.
+
+    Args:
+        tool_name: Name of the tool (e.g., 'restic', 'rclone')
+
+    Returns:
+        Dict with 'available', 'version', 'last_checked' or None if not cached/expired.
+    """
+    status = _load_status_file()
+    tools_cache = status.get('tools', {})
+    tool_info = tools_cache.get(tool_name)
+
+    if not tool_info:
+        return None
+
+    # Check if cache is still valid
+    last_checked_str = tool_info.get('last_checked')
+    if not last_checked_str:
+        return None
+
+    try:
+        last_checked = datetime.fromisoformat(last_checked_str.replace('Z', '+00:00'))
+        age_hours = (datetime.now(timezone.utc) - last_checked).total_seconds() / 3600
+        if age_hours > TOOL_CACHE_TTL_HOURS:
+            return None  # Cache expired
+        return tool_info
+    except (ValueError, TypeError):
+        return None
+
+
+def update_tool_cache(tool_name: str, available: bool, version: str) -> None:
+    """Update cached tool availability info in status file.
+
+    Args:
+        tool_name: Name of the tool (e.g., 'restic', 'rclone')
+        available: Whether the tool is available
+        version: Version string or error message
+    """
+    status = _load_status_file()
+    if 'tools' not in status:
+        status['tools'] = {}
+
+    status['tools'][tool_name] = {
+        'available': available,
+        'version': version,
+        'last_checked': datetime.now(timezone.utc).isoformat()
+    }
+    _save_status_file(status)
+
+
+def invalidate_tool_cache(tool_name: str) -> None:
+    """Invalidate cached tool info (call when tool fails unexpectedly).
+
+    Args:
+        tool_name: Name of the tool to invalidate
+    """
+    status = _load_status_file()
+    if 'tools' in status and tool_name in status['tools']:
+        del status['tools'][tool_name]
+        _save_status_file(status)
 
 
 def get_restic_install_instructions() -> str:
@@ -226,6 +291,9 @@ After installation:
 def validate_required_tools(require_rclone: bool = False) -> Tuple[bool, List[str]]:
     """Validate that required external tools are available.
 
+    Uses cached tool availability from status file when available (24h TTL).
+    Falls back to actual tool check if cache is missing or expired.
+
     Args:
         require_rclone: If True, also check for rclone availability
 
@@ -234,22 +302,40 @@ def validate_required_tools(require_rclone: bool = False) -> Tuple[bool, List[st
     """
     errors = []
 
-    # Check restic
-    restic_ok, restic_result = check_tool_available(RESTIC_EXE)
+    # Check restic (use cache if available)
+    cached_restic = get_cached_tool_info(RESTIC_EXE)
+    if cached_restic:
+        restic_ok = cached_restic.get('available', False)
+        restic_result = cached_restic.get('version', 'unknown')
+        if restic_ok:
+            logging.debug(f"Found restic (cached): {restic_result}")
+    else:
+        restic_ok, restic_result = check_tool_available(RESTIC_EXE)
+        update_tool_cache(RESTIC_EXE, restic_ok, restic_result)
+        if restic_ok:
+            logging.debug(f"Found restic: {restic_result}")
+
     if not restic_ok:
         errors.append(f"ERROR: {restic_result}")
         errors.append(get_restic_install_instructions())
-    else:
-        logging.debug(f"Found restic: {restic_result}")
 
-    # Check rclone if required
+    # Check rclone if required (use cache if available)
     if require_rclone:
-        rclone_ok, rclone_result = check_tool_available(RCLONE_EXE)
+        cached_rclone = get_cached_tool_info(RCLONE_EXE)
+        if cached_rclone:
+            rclone_ok = cached_rclone.get('available', False)
+            rclone_result = cached_rclone.get('version', 'unknown')
+            if rclone_ok:
+                logging.debug(f"Found rclone (cached): {rclone_result}")
+        else:
+            rclone_ok, rclone_result = check_tool_available(RCLONE_EXE)
+            update_tool_cache(RCLONE_EXE, rclone_ok, rclone_result)
+            if rclone_ok:
+                logging.debug(f"Found rclone: {rclone_result}")
+
         if not rclone_ok:
             errors.append(f"ERROR: {rclone_result}")
             errors.append(get_rclone_install_instructions())
-        else:
-            logging.debug(f"Found rclone: {rclone_result}")
 
     return len(errors) == 0, errors
 
@@ -369,6 +455,7 @@ VALID_REPO_FIELDS = {
     'name', 'repo', 'password', 'password_env', 'password_file', 'password_command',
     'sources', 'exclude', 'exclude_file', 'exclude_if_present',
     'retention', 'prune-interval', 'backup-interval', 'use-vss', 'sync-from', 'sync-to', 'tags', 'one-file-system', 'wsl',
+    'skip-if-unchanged',  # Skip backup if no files changed (uses USN Journal or dry-run)
 }
 
 REQUIRED_REPO_FIELDS = {'name', 'repo', 'sources'}
@@ -556,24 +643,37 @@ class ResticRunner:
 
         cmd_str = subprocess.list2cmdline(cmd)
 
-        # Build debug info with relevant environment variables (not password)
-        env_debug = []
-        if env:
-            if "RESTIC_REPOSITORY" in env:
-                env_debug.append(f"RESTIC_REPOSITORY={env['RESTIC_REPOSITORY']}")
-            if "RESTIC_PASSWORD" in env:
-                env_debug.append("RESTIC_PASSWORD=***")
-            if "RESTIC_PASSWORD_FILE" in env:
-                env_debug.append(f"RESTIC_PASSWORD_FILE={env['RESTIC_PASSWORD_FILE']}")
-            if "RESTIC_PASSWORD_COMMAND" in env:
-                env_debug.append(f"RESTIC_PASSWORD_COMMAND={env['RESTIC_PASSWORD_COMMAND']}")
-        env_str = " ".join(env_debug) + " " if env_debug else ""
+        # Build debug string with password masked
+        if use_wsl:
+            # For WSL, env vars are embedded in the bash command, not passed via env
+            # Mask the password in the command string
+            if env and "RESTIC_PASSWORD" in env:
+                # Mask the password in the WSL command
+                pwd_val = env['RESTIC_PASSWORD']
+                cmd_str_masked = cmd_str.replace(pwd_val, '***')
+            else:
+                cmd_str_masked = cmd_str
+            env_str = ""  # Don't show env vars - they're not used for WSL
+        else:
+            # For non-WSL, env vars are passed via subprocess.run(env=...)
+            cmd_str_masked = cmd_str
+            env_debug = []
+            if env:
+                if "RESTIC_REPOSITORY" in env:
+                    env_debug.append(f"RESTIC_REPOSITORY={env['RESTIC_REPOSITORY']}")
+                if "RESTIC_PASSWORD" in env:
+                    env_debug.append("RESTIC_PASSWORD=***")
+                if "RESTIC_PASSWORD_FILE" in env:
+                    env_debug.append(f"RESTIC_PASSWORD_FILE={env['RESTIC_PASSWORD_FILE']}")
+                if "RESTIC_PASSWORD_COMMAND" in env:
+                    env_debug.append(f"RESTIC_PASSWORD_COMMAND={env['RESTIC_PASSWORD_COMMAND']}")
+            env_str = " ".join(env_debug) + " " if env_debug else ""
 
         if dry_run:
-            logging.info(f"[DRY-RUN] Would execute: {env_str}{cmd_str}")
+            logging.info(f"[DRY-RUN] Would execute: {env_str}{cmd_str_masked}")
             return True, "", "", None
 
-        logging.debug(f"Executing: {env_str}{cmd_str}")
+        logging.debug(f"Executing: {env_str}{cmd_str_masked}")
 
         try:
             # CREATE_NO_WINDOW prevents console popup on Windows
@@ -616,6 +716,8 @@ class ResticRunner:
             elif not self._restic_not_found_warned:
                 print("ERROR: 'restic' not found. Ensure restic is in your PATH.", file=sys.stderr)
                 self._restic_not_found_warned = True
+                # Invalidate cached tool info since restic is now missing
+                invalidate_tool_cache(RESTIC_EXE)
             return False, "", "restic_not_found", None
         except (subprocess.SubprocessError, OSError) as e:
             return False, "", str(e), None
@@ -1355,31 +1457,106 @@ def update_prune_status(repo_name: str, success: bool, error: Optional[str] = No
 
 def update_backup_status(
     repo_name: str,
-    source: str,
     success: bool,
     error: Optional[str] = None,
-    snapshot_id: Optional[str] = None
+    snapshot_id: Optional[str] = None,
+    files_new: Optional[int] = None,
+    files_changed: Optional[int] = None,
+    files_unmodified: Optional[int] = None,
+    data_added: Optional[int] = None,
+    total_bytes_processed: Optional[int] = None,
+    timestamp: Optional[str] = None,
+    skipped: bool = False
 ) -> None:
-    """Update the backup status for a repository source.
+    """Update the backup status for a repository (per-repo, not per-source).
+
+    One snapshot = one repo entry, regardless of how many sources were included.
 
     Args:
         repo_name: Name of the repository
-        source: Source path that was backed up
         success: Whether the backup succeeded
         error: Error message if backup failed
         snapshot_id: Short ID of the created snapshot (if successful)
+        files_new: Number of new files backed up
+        files_changed: Number of changed files backed up
+        files_unmodified: Number of unchanged files
+        data_added: Bytes of new data added to repository
+        total_bytes_processed: Total bytes processed during backup
+        timestamp: Optional ISO timestamp to use (for consistent timestamps across updates)
+        skipped: Whether backup was skipped due to no changes detected
+
+    Note:
+        - last_backup is only updated on SUCCESS when not skipped (used for health checks)
+        - last_backup_attempt is always updated (tracks when we tried/checked)
+        - This ensures failed/skipped backups don't make health checks think we're up-to-date
     """
     status = _load_status_file()
     if "backup" not in status:
         status["backup"] = {}
 
-    key = f"{repo_name}:{source}"
-    status["backup"][key] = {
-        "last_backup": datetime.now(timezone.utc).isoformat(),
-        "success": success,
-        "error": error,
-        "snapshot_id": snapshot_id
+    key = repo_name  # Per-repo key (not per-source)
+    now = timestamp or datetime.now(timezone.utc).isoformat()
+
+    # Get existing entry or create new one
+    existing = status["backup"].get(key, {})
+
+    # Build updated entry
+    entry = {
+        "last_backup_attempt": now,
+        "last_backup_success": success,
+        "last_backup_error": error,
+        "skipped": skipped,
     }
+
+    # Only update last_backup timestamp on SUCCESS when not skipped
+    # (skipped means we checked but found no changes, so no new snapshot was created)
+    if success and not skipped:
+        entry["last_backup"] = now
+        entry["snapshot_id"] = snapshot_id
+        # Store stats on success
+        if files_new is not None:
+            entry["files_new"] = files_new
+        if files_changed is not None:
+            entry["files_changed"] = files_changed
+        if files_unmodified is not None:
+            entry["files_unmodified"] = files_unmodified
+        if data_added is not None:
+            entry["data_added"] = data_added
+        if total_bytes_processed is not None:
+            entry["total_bytes_processed"] = total_bytes_processed
+        # Clear has_changes since we just backed up
+        entry["last_check_has_changes"] = False
+    elif success and skipped:
+        # Preserve last_backup from previous successful backup (no new snapshot created)
+        if "last_backup" in existing:
+            entry["last_backup"] = existing["last_backup"]
+        if "snapshot_id" in existing:
+            entry["snapshot_id"] = existing["snapshot_id"]
+        # Preserve stats from last successful backup
+        for stat_key in ["files_new", "files_changed", "files_unmodified", "data_added", "total_bytes_processed"]:
+            if stat_key in existing:
+                entry[stat_key] = existing[stat_key]
+        # Clear has_changes since we verified no changes
+        entry["last_check_has_changes"] = False
+    else:
+        # On failure, preserve the last successful backup time
+        if "last_backup" in existing:
+            entry["last_backup"] = existing["last_backup"]
+        if "snapshot_id" in existing:
+            entry["snapshot_id"] = existing["snapshot_id"]
+        # Preserve stats from last successful backup
+        for stat_key in ["files_new", "files_changed", "files_unmodified", "data_added", "total_bytes_processed"]:
+            if stat_key in existing:
+                entry[stat_key] = existing[stat_key]
+
+    # Preserve last_check info
+    if "last_check" in existing:
+        entry["last_check"] = existing["last_check"]
+    if "last_check_has_changes" in existing and not success:
+        # Preserve has_changes on failure (we still know about the changes)
+        entry["last_check_has_changes"] = existing["last_check_has_changes"]
+
+    status["backup"][key] = entry
     _save_status_file(status)
 
 
@@ -1411,22 +1588,20 @@ def get_all_backup_errors() -> List[Dict[str, Any]]:
     """Get all backup errors from the status file.
 
     Returns:
-        List of dicts with repo, source, error, and timestamp for each failure.
+        List of dicts with repo, error, and timestamp for each failure.
+        (per-repo status, not per-source)
     """
     status = _load_status_file()
     backup_status = status.get("backup", {})
     errors = []
 
-    for key, val in backup_status.items():
-        if not val.get("success", True):
-            parts = key.split(":", 1)
-            repo_name = parts[0]
-            source = parts[1] if len(parts) > 1 else "unknown"
+    for repo_name, val in backup_status.items():
+        if not val.get("last_backup_success", True):
             errors.append({
                 "repo": repo_name,
-                "source": source,
-                "error": val.get("error", "Unknown error"),
-                "last_backup": val.get("last_backup")
+                "error": val.get("last_backup_error", "Unknown error"),
+                "last_backup": val.get("last_backup"),
+                "last_attempt": val.get("last_backup_attempt")
             })
 
     return errors
@@ -1848,3 +2023,968 @@ def diagnose_rclone_issues(dest_id: str) -> List[str]:
         diagnostics.append(f"  remote access: ERROR - {e}")
 
     return diagnostics
+
+
+# =============================================================================
+# OPTIMIZATION FUNCTIONS
+# Fast interval checks, skip-if-unchanged, and cached health checks
+# =============================================================================
+
+# USN Journal reason codes we care about (file content/metadata changes)
+USN_REASON_DATA_OVERWRITE = 0x00000001
+USN_REASON_DATA_EXTEND = 0x00000002
+USN_REASON_DATA_TRUNCATION = 0x00000004
+USN_REASON_NAMED_DATA_OVERWRITE = 0x00000010
+USN_REASON_NAMED_DATA_EXTEND = 0x00000020
+USN_REASON_NAMED_DATA_TRUNCATION = 0x00000040
+USN_REASON_FILE_CREATE = 0x00000100
+USN_REASON_FILE_DELETE = 0x00000200
+USN_REASON_RENAME_NEW_NAME = 0x00002000
+USN_REASON_SECURITY_CHANGE = 0x00000800
+USN_REASON_BASIC_INFO_CHANGE = 0x00008000  # attributes, timestamps
+
+# Combined mask for "file changed" reasons (excludes security/timestamp-only changes)
+USN_CHANGE_REASONS = (
+    USN_REASON_DATA_OVERWRITE | USN_REASON_DATA_EXTEND | USN_REASON_DATA_TRUNCATION |
+    USN_REASON_NAMED_DATA_OVERWRITE | USN_REASON_NAMED_DATA_EXTEND | USN_REASON_NAMED_DATA_TRUNCATION |
+    USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_NEW_NAME
+)
+
+
+def update_last_check(
+    repo_name: str,
+    source: str,
+    has_changes: bool
+) -> None:
+    """Update the last_check timestamp and has_changes flag.
+
+    Used by skip-if-unchanged feature to track when we last checked for changes
+    and whether changes were detected.
+
+    Args:
+        repo_name: Name of the repository
+        source: Source path that was checked
+        has_changes: Whether changes were detected
+    """
+    status = _load_status_file()
+    if "backup" not in status:
+        status["backup"] = {}
+
+    key = f"{repo_name}:{source}"
+    now = datetime.now(timezone.utc).isoformat()
+
+    # Get existing entry or create new one
+    existing = status["backup"].get(key, {})
+
+    # Update check info while preserving backup info
+    existing["last_check"] = now
+    existing["last_check_has_changes"] = has_changes
+
+    status["backup"][key] = existing
+    _save_status_file(status)
+
+
+def get_last_backup_time_from_status(
+    repo_name: str
+) -> Optional[datetime]:
+    """Get the last successful backup time from the status file.
+
+    This is faster than querying restic directly and is used for
+    interval checking optimization.
+
+    Uses per-repo keys (not per-source) since one backup creates one snapshot
+    regardless of how many sources are included.
+
+    Args:
+        repo_name: Name of the repository
+
+    Returns:
+        datetime of last successful backup, or None if not found.
+    """
+    status = _load_status_file()
+    key = repo_name  # Per-repo key
+    backup_info = status.get("backup", {}).get(key, {})
+
+    last_backup_str = backup_info.get("last_backup")
+    if last_backup_str:
+        try:
+            return datetime.fromisoformat(last_backup_str.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+    return None
+
+
+def get_last_check_info(
+    repo_name: str,
+    source: str
+) -> Tuple[Optional[datetime], bool]:
+    """Get the last check time and has_changes flag from status file.
+
+    Used by skip-if-unchanged to determine if we need to re-check for changes.
+
+    Args:
+        repo_name: Name of the repository
+        source: Source path
+
+    Returns:
+        Tuple of (last_check_datetime, has_changes_flag)
+        Returns (None, False) if no check info exists.
+    """
+    status = _load_status_file()
+    key = f"{repo_name}:{source}"
+    backup_info = status.get("backup", {}).get(key, {})
+
+    last_check_str = backup_info.get("last_check")
+    has_changes = backup_info.get("last_check_has_changes", False)
+
+    last_check = None
+    if last_check_str:
+        try:
+            last_check = datetime.fromisoformat(last_check_str.replace('Z', '+00:00'))
+        except ValueError:
+            pass
+
+    return last_check, has_changes
+
+
+def is_ntfs_volume(path: str) -> bool:
+    """Check if a path is on an NTFS volume.
+
+    Used to determine if USN Journal is available for change detection.
+
+    Args:
+        path: File or directory path to check
+
+    Returns:
+        True if path is on NTFS volume, False otherwise.
+    """
+    if sys.platform != "win32":
+        return False
+
+    try:
+        import ctypes
+
+        # Extract drive letter
+        if len(path) < 2:
+            return False
+
+        # Handle various path formats
+        if path.startswith('//') or path.startswith('\\\\'):
+            # UNC path - not local NTFS
+            return False
+
+        drive = os.path.splitdrive(path)[0]
+        if not drive:
+            return False
+
+        drive = drive.rstrip(':') + ':\\'
+
+        # Get volume information
+        fs_type = ctypes.create_unicode_buffer(32)
+        result = ctypes.windll.kernel32.GetVolumeInformationW(
+            drive, None, 0, None, None, None, fs_type, 32
+        )
+
+        if result == 0:
+            return False
+
+        return fs_type.value.upper() == 'NTFS'
+
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
+def usn_journal_available(path: str) -> Tuple[bool, Optional[str]]:
+    """Check if USN Journal is enabled and accessible for volume.
+
+    Requires admin privileges to query USN Journal.
+
+    Args:
+        path: Path to check (drive letter extracted automatically)
+
+    Returns:
+        Tuple of (available, error_message)
+        - available: True if USN Journal is available
+        - error_message: Error description if not available, None otherwise
+    """
+    if platform.system() != 'Windows':
+        return False, "USN Journal only available on Windows"
+
+    # Extract drive letter from path
+    drive = os.path.splitdrive(os.path.abspath(path))[0]
+    if not drive:
+        return False, "Cannot determine drive letter"
+
+    try:
+        creation_flags = 0x08000000 if sys.platform == 'win32' else 0  # CREATE_NO_WINDOW
+        result = subprocess.run(
+            ['fsutil', 'usn', 'queryjournal', drive],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=creation_flags
+        )
+
+        if result.returncode == 0 and 'Usn Journal ID' in result.stdout:
+            return True, None
+
+        # Check for access denied (not running as admin)
+        if 'access is denied' in result.stderr.lower():
+            return False, "Access denied (requires admin)"
+
+        # Journal not enabled or other error
+        return False, f"USN Journal not enabled on {drive}"
+
+    except subprocess.TimeoutExpired:
+        return False, "Timeout querying USN Journal"
+    except FileNotFoundError:
+        return False, "fsutil not found"
+    except (subprocess.SubprocessError, OSError) as e:
+        return False, str(e)
+
+
+def get_change_detection_method(
+    repo_config: Dict[str, Any],
+    source: str
+) -> str:
+    """Determine the best change detection method for a source.
+
+    Args:
+        repo_config: Repository configuration dict
+        source: Source path to check
+
+    Returns:
+        Always 'dry-run' - restic backup --dry-run for change detection.
+
+    Note:
+        USN Journal was considered but disabled because:
+        - fsutil usn readjournal returns changes for the ENTIRE drive
+        - No path filtering: file names + parent FRNs only, not full paths
+        - Resolving parent FRNs to paths requires MFT parsing (complex, slow)
+        - Background Windows activity (temp files, logs) causes constant
+          false positives, making USN useless as an optimization
+        - dry-run correctly filters by source path (~30s but accurate)
+
+        The USN functions remain for potential future use if we implement
+        proper path filtering via Windows API or MFT parsing.
+    """
+    # Always use dry-run for now - it correctly filters by source path
+    # See docstring note for why USN is disabled
+    return 'dry-run'
+
+
+def parse_backup_json_output(stdout: str) -> Dict[str, Any]:
+    """Parse restic backup --json output for summary stats.
+
+    Restic outputs multiple JSON lines during backup. The summary
+    is the line with message_type="summary".
+
+    Args:
+        stdout: Full stdout from restic backup --json
+
+    Returns:
+        Dict with keys: files_new, files_changed, files_unmodified,
+        data_added, total_bytes_processed, snapshot_id
+        Returns empty dict if no summary found or on parse error.
+    """
+    if not stdout:
+        return {}
+
+    for line in stdout.strip().split('\n'):
+        line = line.strip()
+        if not line:
+            continue
+
+        try:
+            data = json.loads(line)
+            if data.get('message_type') == 'summary':
+                return {
+                    'files_new': data.get('files_new', 0),
+                    'files_changed': data.get('files_changed', 0),
+                    'files_unmodified': data.get('files_unmodified', 0),
+                    'data_added': data.get('data_added', 0),
+                    'total_bytes_processed': data.get('total_bytes_processed', 0),
+                    'snapshot_id': data.get('snapshot_id'),
+                }
+        except json.JSONDecodeError:
+            continue
+
+    return {}
+
+
+def backup_has_changes(stats: Dict[str, Any]) -> bool:
+    """Check if backup stats indicate any file changes.
+
+    Args:
+        stats: Dict from parse_backup_json_output()
+
+    Returns:
+        True if there are new or changed files, False otherwise.
+    """
+    files_new = stats.get('files_new', 0)
+    files_changed = stats.get('files_changed', 0)
+    return files_new > 0 or files_changed > 0
+
+
+def get_repository_health_from_status(
+    repo_name: str,
+    stale_minutes: int,
+    sources: Optional[List[str]] = None
+) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """Get repository health status from the status file (fast check).
+
+    This reads from the cached status file instead of querying restic,
+    providing near-instant health checks.
+
+    Falls back to change_checks if backup entry is missing but sources had
+    recent checks with no changes (i.e., backup was skipped because nothing changed).
+
+    Args:
+        repo_name: Name of the repository
+        stale_minutes: Consider stale if no backup within this many minutes
+        sources: Optional list of source paths (for fallback to change_checks)
+
+    Returns:
+        Tuple of (is_healthy, status_message, backup_info)
+        - is_healthy: True if last backup is within threshold
+        - status_message: Human-readable status string
+        - backup_info: Full backup status dict, or None if not found
+    """
+    status = _load_status_file()
+    backup_status = status.get("backup", {})
+    change_checks = status.get("change_checks", {})
+
+    # Look for per-repo key (new format: backup[repo_name])
+    latest_info = backup_status.get(repo_name)
+    latest_time = None
+
+    if latest_info:
+        # Determine which timestamp to use for freshness:
+        # - If last attempt succeeded AND was skipped → use last_backup_attempt (we verified no changes)
+        # - If last attempt succeeded AND ran backup → use last_backup (actual snapshot time)
+        # - If last attempt failed → use last_backup (last SUCCESSFUL backup, ignore failed attempt)
+        last_success = latest_info.get("last_backup_success", True)
+        was_skipped = latest_info.get("skipped", False)
+
+        if last_success and was_skipped:
+            # Skipped backup = we checked and found no changes, repo is fresh
+            freshness_str = latest_info.get("last_backup_attempt")
+        else:
+            # Use last actual backup (whether last attempt succeeded or failed)
+            freshness_str = latest_info.get("last_backup")
+
+        if freshness_str:
+            try:
+                latest_time = datetime.fromisoformat(
+                    freshness_str.replace('Z', '+00:00')
+                )
+            except ValueError:
+                latest_time = None
+
+    # Fallback: if no backup entry but we have sources, check change_checks
+    # This handles repos that always skip (no changes detected)
+    if latest_time is None and sources:
+        all_sources_checked_recently = True
+        latest_check_time = None
+
+        for source in sources:
+            key = f"{repo_name}:{source}"
+            check_info = change_checks.get(key)
+
+            if not check_info:
+                all_sources_checked_recently = False
+                break
+
+            # If source has changes pending, it's not healthy (needs backup)
+            if check_info.get('has_changes', True):
+                all_sources_checked_recently = False
+                break
+
+            last_check_str = check_info.get('last_check')
+            if last_check_str:
+                try:
+                    check_time = datetime.fromisoformat(
+                        last_check_str.replace('Z', '+00:00')
+                    )
+                    if latest_check_time is None or check_time > latest_check_time:
+                        latest_check_time = check_time
+                except ValueError:
+                    pass
+
+        if all_sources_checked_recently and latest_check_time:
+            latest_time = latest_check_time
+            # Create a synthetic backup_info for the return value
+            latest_info = {
+                'last_backup_attempt': latest_check_time.isoformat(),
+                'skipped': True,
+                'last_check_has_changes': False
+            }
+
+    if latest_time is None:
+        return False, "No status data (use --thorough)", None
+
+    # Calculate age for freshness check (check time)
+    now = datetime.now(timezone.utc)
+    age_seconds = (now - latest_time).total_seconds()
+    age_minutes = int(age_seconds / 60)
+
+    def format_age(minutes: int) -> str:
+        """Format age in minutes to human-readable string."""
+        if minutes < 60:
+            return f"{minutes}m"
+        elif minutes < 1440:
+            hours = minutes // 60
+            mins = minutes % 60
+            return f"{hours}h {mins}m"
+        else:
+            days = minutes // 1440
+            hours = (minutes % 1440) // 60
+            return f"{days}d {hours}h"
+
+    check_age_str = format_age(age_minutes)
+
+    # Get last actual backup time (different from check time if skipped)
+    last_backup_str = latest_info.get("last_backup") if latest_info else None
+    if last_backup_str:
+        try:
+            backup_time = datetime.fromisoformat(
+                last_backup_str.replace('Z', '+00:00')
+            )
+            backup_age_seconds = (now - backup_time).total_seconds()
+            backup_age_minutes = int(backup_age_seconds / 60)
+            backup_age_str = format_age(backup_age_minutes)
+        except ValueError:
+            backup_age_str = "unknown"
+    else:
+        backup_age_str = "unknown"
+
+    is_healthy = age_minutes <= stale_minutes
+
+    if is_healthy:
+        status_msg = f"OK (cached, changes checked {check_age_str} ago, backup {backup_age_str} ago)"
+    else:
+        threshold_str = f"{stale_minutes // 60}h" if stale_minutes >= 60 else f"{stale_minutes}m"
+        status_msg = f"STALE (changes checked {check_age_str} ago, backup {backup_age_str} ago, threshold: {threshold_str}, cached)"
+
+    return is_healthy, status_msg, latest_info
+
+
+# =============================================================================
+# MULTI-SOURCE CHANGE DETECTION HELPERS
+# Functions for tracking changes per-source and coordinating multi-source backups
+# =============================================================================
+
+
+def _is_check_fresh(
+    info: Dict[str, Any],
+    last_backup_time: Optional[datetime]
+) -> bool:
+    """Check if a cached change_check result is fresh (checked after last backup).
+
+    A check is "fresh" if last_check > last_backup. Stale checks (before backup)
+    cannot be trusted - files may have changed since the backup.
+
+    Args:
+        info: The change_checks entry for a source
+        last_backup_time: When the last backup occurred (None if never backed up)
+
+    Returns:
+        True if the cached result is fresh and can be trusted
+    """
+    if not last_backup_time:
+        return False  # No backup = can't compare, treat as stale
+
+    last_check_str = info.get('last_check')
+    if not last_check_str:
+        return False  # No check timestamp = stale
+
+    try:
+        last_check_time = datetime.fromisoformat(
+            last_check_str.replace('Z', '+00:00')
+        )
+        return last_check_time > last_backup_time
+    except ValueError:
+        return False
+
+
+def has_any_source_changes(repo_name: str, sources: List[str]) -> bool:
+    """Check if ANY source has fresh cached has_changes=True.
+
+    Only returns True if:
+    - has_changes=True AND
+    - last_check > last_backup (the check is fresh, not stale)
+
+    If the check is stale (before last backup), we can't trust it.
+
+    Args:
+        repo_name: Name of the repository
+        sources: List of source paths
+
+    Returns:
+        True if any source has fresh cached has_changes=True
+    """
+    status = _load_status_file()
+    change_checks = status.get('change_checks', {})
+    backup_status = status.get('backup', {})
+
+    # Get last backup time
+    last_backup_time = None
+    backup_info = backup_status.get(repo_name, {})
+    last_backup_str = backup_info.get('last_backup')
+    if last_backup_str:
+        try:
+            last_backup_time = datetime.fromisoformat(
+                last_backup_str.replace('Z', '+00:00')
+            )
+        except ValueError:
+            pass
+
+    for source in sources:
+        key = f"{repo_name}:{source}"
+        info = change_checks.get(key, {})
+
+        if info.get('has_changes', False):
+            # Only trust if the check is fresh (after last backup)
+            if _is_check_fresh(info, last_backup_time):
+                return True
+            # Stale has_changes=True - ignore it, will need re-check
+
+    return False
+
+
+def get_sources_needing_check(repo_name: str, sources: List[str]) -> List[str]:
+    """Get sources that need change detection (dry-run check).
+
+    Only skip sources where we KNOW changes exist (fresh has_changes=True):
+    - Fresh + has_changes=True: Skip - we already know backup is needed
+
+    Need to check sources where:
+    - No cached data exists
+    - Stale data (last_check <= last_backup) - can't trust it
+    - Fresh + has_changes=False - files might have changed since last_check!
+
+    The only benefit of caching is avoiding re-checks when we know
+    changes are pending but backup hasn't run yet (e.g., backup failed).
+
+    Args:
+        repo_name: Name of the repository
+        sources: List of source paths
+
+    Returns:
+        List of source paths that need to be checked for changes.
+    """
+    status = _load_status_file()
+    change_checks = status.get('change_checks', {})
+    backup_status = status.get('backup', {})
+
+    # Get last backup time for this repo (per-repo key)
+    last_backup_time = None
+    backup_info = backup_status.get(repo_name, {})
+    last_backup_str = backup_info.get('last_backup')
+    if last_backup_str:
+        try:
+            last_backup_time = datetime.fromisoformat(
+                last_backup_str.replace('Z', '+00:00')
+            )
+        except ValueError:
+            pass
+
+    need_check = []
+    for source in sources:
+        key = f"{repo_name}:{source}"
+        info = change_checks.get(key, {})
+
+        # Only skip if we have FRESH has_changes=True
+        # (we already know changes exist, no point re-checking)
+        if info.get('has_changes', False) and _is_check_fresh(info, last_backup_time):
+            logging.debug(
+                f"[check] Skipping re-check for {source}: "
+                f"fresh has_changes=True (changes already detected)"
+            )
+            continue
+
+        # All other cases need checking:
+        # - No data
+        # - Stale data (last_check <= last_backup)
+        # - Fresh has_changes=False (files might have changed since last_check)
+        need_check.append(source)
+
+    return need_check
+
+
+def clear_change_flags(repo_name: str, sources: List[str], timestamp: Optional[str] = None) -> None:
+    """Clear has_changes flags for all sources after successful backup.
+
+    Called after backup creates a snapshot - all changes are now backed up.
+    Preserves USN tracking info (last_usn, usn_journal_id) for next check.
+    Sets detection_method='backup' since we just ran an actual backup.
+
+    Args:
+        repo_name: Name of the repository
+        sources: List of source paths to clear
+        timestamp: Optional ISO timestamp to use (for consistent timestamps across updates)
+    """
+    status = _load_status_file()
+    change_checks = status.setdefault('change_checks', {})
+    now = timestamp or datetime.now(timezone.utc).isoformat()
+
+    for source in sources:
+        key = f"{repo_name}:{source}"
+        if key in change_checks:
+            # Preserve existing USN tracking info
+            existing = change_checks[key]
+            existing['has_changes'] = False
+            existing['last_check'] = now
+            # Set detection_method to 'backup' since we just ran actual backup
+            existing['detection_method'] = 'backup'
+            # Keep: last_usn, usn_journal_id
+        else:
+            change_checks[key] = {
+                'has_changes': False,
+                'last_check': now,
+                'detection_method': 'backup'
+            }
+
+    _save_status_file(status)
+
+
+def update_source_check(
+    repo_name: str,
+    source: str,
+    has_changes: bool,
+    detection_method: str = 'dry-run',
+    last_usn: Optional[int] = None,
+    usn_journal_id: Optional[int] = None
+) -> None:
+    """Update change detection result for a single source.
+
+    Args:
+        repo_name: Repository name
+        source: Source path
+        has_changes: Whether changes were detected
+        detection_method: 'usn' or 'dry-run'
+        last_usn: Current USN number (for next check)
+        usn_journal_id: Journal ID (to detect journal reset)
+    """
+    status = _load_status_file()
+    change_checks = status.setdefault('change_checks', {})
+
+    key = f"{repo_name}:{source}"
+    entry = {
+        'last_check': datetime.now(timezone.utc).isoformat(),
+        'has_changes': has_changes,
+        'detection_method': detection_method
+    }
+
+    if detection_method == 'usn':
+        if last_usn is not None:
+            entry['last_usn'] = last_usn
+        if usn_journal_id is not None:
+            entry['usn_journal_id'] = usn_journal_id
+
+    change_checks[key] = entry
+    _save_status_file(status)
+
+
+def get_last_usn_info(repo_name: str, source: str) -> Tuple[Optional[int], Optional[int]]:
+    """Get last USN and journal ID for a source.
+
+    Returns: (last_usn, usn_journal_id) - both None if not tracked
+    """
+    status = _load_status_file()
+    key = f"{repo_name}:{source}"
+    info = status.get('change_checks', {}).get(key, {})
+
+    return info.get('last_usn'), info.get('usn_journal_id')
+
+
+def get_usn_journal_id(drive: str) -> Optional[int]:
+    """Get the current USN Journal ID for a drive.
+
+    Args:
+        drive: Drive letter (e.g., 'C:' or 'C')
+
+    Returns:
+        Journal ID as integer, or None if unavailable.
+    """
+    if sys.platform != "win32":
+        return None
+
+    # Normalize drive letter
+    drive = drive.rstrip(':\\').upper()
+    if not drive:
+        return None
+
+    try:
+        creation_flags = 0x08000000  # CREATE_NO_WINDOW
+        result = subprocess.run(
+            ['fsutil', 'usn', 'queryjournal', f'{drive}:'],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=creation_flags
+        )
+
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                if 'Usn Journal ID' in line:
+                    # Format: "Usn Journal ID      : 0x01db4..."
+                    parts = line.split(':')
+                    if len(parts) >= 2:
+                        try:
+                            return int(parts[1].strip(), 16)
+                        except ValueError:
+                            return None
+        return None
+
+    except (subprocess.TimeoutExpired, FileNotFoundError, subprocess.SubprocessError, OSError):
+        return None
+
+
+def check_usn_changes(
+    path: str,
+    since_usn: Optional[int] = None,
+    since_time: Optional[datetime] = None
+) -> Tuple[bool, List[str], Optional[int]]:
+    """Query USN Journal for changes in path since last check.
+
+    Uses fsutil to enumerate USN records.
+
+    Args:
+        path: Directory path to check for changes
+        since_usn: Last known USN number (preferred, more reliable)
+        since_time: Fallback - check for changes since this time (unused currently)
+
+    Returns: (has_changes, list_of_changed_files, current_usn)
+        - has_changes: True if any files under path were modified
+        - list_of_changed_files: Up to 100 changed file paths (for logging)
+        - current_usn: Current USN to save for next check (None on error)
+    """
+    if platform.system() != 'Windows':
+        return True, [], None  # Fallback to dry-run on non-Windows
+
+    path = os.path.abspath(path)
+    drive = os.path.splitdrive(path)[0]
+    if not drive:
+        return True, [], None
+
+    drive = drive.rstrip(':')
+
+    try:
+        creation_flags = 0x08000000  # CREATE_NO_WINDOW
+
+        # Get current USN for next time
+        current_usn = None
+        journal_result = subprocess.run(
+            ['fsutil', 'usn', 'queryjournal', f'{drive}:'],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=creation_flags
+        )
+
+        if journal_result.returncode == 0:
+            for line in journal_result.stdout.splitlines():
+                if 'Next Usn' in line:
+                    parts = line.split(':')
+                    if len(parts) >= 2:
+                        try:
+                            current_usn = int(parts[1].strip(), 16)
+                        except ValueError:
+                            pass
+                        break
+
+        # If we have a since_usn, use readjournal to get changes since that USN
+        if since_usn is not None and current_usn is not None:
+            # Use readjournal with startusn parameter to read changes since last check
+            # fsutil usn readjournal <drive> startusn=<usn>
+            read_result = subprocess.run(
+                ['fsutil', 'usn', 'readjournal', f'{drive}:', f'startusn={since_usn}'],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                creationflags=creation_flags
+            )
+
+            if read_result.returncode != 0:
+                logging.debug(f"USN readjournal failed: {read_result.stderr}")
+                return True, [], current_usn  # Assume changes on error
+
+            # Check if any record has a relevant change reason
+            # Note: fsutil reads entire drive journal, no path filtering available
+            for line in read_result.stdout.splitlines():
+                if ':' not in line:
+                    continue
+                field_name, field_value = line.split(':', 1)
+                if field_name.strip() == 'Reason':
+                    hex_value = field_value.strip().split(':')[0].split()[0]
+                    try:
+                        if int(hex_value, 16) & USN_CHANGE_REASONS:
+                            return True, [], current_usn  # Found a change
+                    except (ValueError, IndexError):
+                        pass
+
+            return False, [], current_usn  # No relevant changes
+
+        # No since_usn - first run, assume changes exist
+        return True, [], current_usn
+
+    except subprocess.TimeoutExpired:
+        logging.warning("USN Journal query timed out")
+        return True, [], None
+    except (FileNotFoundError, subprocess.SubprocessError, OSError) as e:
+        logging.debug(f"USN Journal error: {e}")
+        return True, [], None
+
+
+# =============================================================================
+# PER-REPO BACKUP STATUS (for multi-source support)
+# =============================================================================
+
+
+def should_backup_per_repo(
+    repo_name: str,
+    interval_seconds: int,
+    tolerance: float = 0.05
+) -> Tuple[bool, Optional[int]]:
+    """Check if backup interval has elapsed for a repository.
+
+    Uses per-repo status (not per-source). This is the NEW function for
+    multi-source support. Reads from status file for fast checks.
+
+    Also considers last_check if no changes were found (check counts as activity).
+
+    Args:
+        repo_name: Name of the repository
+        interval_seconds: Backup interval in seconds (0 means always backup)
+        tolerance: Fraction of interval to use as tolerance (default 5%)
+
+    Returns:
+        Tuple of (should_backup, elapsed_seconds)
+        - should_backup: True if interval has elapsed
+        - elapsed_seconds: Seconds since last activity, or None if not found
+    """
+    # If no interval configured, always backup
+    if interval_seconds == 0:
+        return True, None
+
+    status = _load_status_file()
+    backup_info = status.get('backup', {}).get(repo_name, {})
+    change_checks = status.get('change_checks', {})
+
+    # Get last backup time (per-repo)
+    last_backup = None
+    last_backup_str = backup_info.get('last_backup')
+    if last_backup_str:
+        try:
+            last_backup = datetime.fromisoformat(last_backup_str.replace('Z', '+00:00'))
+        except ValueError:
+            pass
+
+    # Get most recent check time where has_changes=False
+    # (if we checked and found no changes, that counts as "handled")
+    latest_no_change_check = None
+    for key, info in change_checks.items():
+        if key.startswith(f"{repo_name}:") and not info.get('has_changes', True):
+            check_time_str = info.get('last_check')
+            if check_time_str:
+                try:
+                    check_time = datetime.fromisoformat(check_time_str.replace('Z', '+00:00'))
+                    if latest_no_change_check is None or check_time > latest_no_change_check:
+                        latest_no_change_check = check_time
+                except ValueError:
+                    pass
+
+    # Effective last activity = max(last_backup, latest_no_change_check)
+    effective_time = last_backup
+    if latest_no_change_check:
+        if effective_time is None or latest_no_change_check > effective_time:
+            effective_time = latest_no_change_check
+
+    if effective_time is None:
+        return True, None  # No data, should backup
+
+    elapsed = (datetime.now(timezone.utc) - effective_time).total_seconds()
+    threshold = interval_seconds * (1 - tolerance)
+
+    return elapsed >= threshold, int(elapsed)
+
+
+# Alias for backwards compatibility with tests expecting utils.should_backup(repo_name, interval_seconds=...)
+# Note: This shadows the original should_backup() which takes runner + repo_config
+# The original is still available for use in restic-start-backups.py via direct call
+_original_should_backup = should_backup  # Save reference to original
+
+
+def should_backup(
+    repo_name_or_runner,
+    repo_config_or_interval: Union[Dict[str, Any], int, None] = None,
+    tolerance: float = 0.05,
+    interval_seconds: Optional[int] = None
+) -> Union[Tuple[bool, Optional[int]], Tuple[bool, Optional[int], int]]:
+    """Check if a repository should be backed up.
+
+    This is a compatibility wrapper that handles both old and new call signatures:
+    - Old: should_backup(runner, repo_config) -> (bool, Optional[int], int)
+    - New: should_backup(repo_name, interval_seconds=...) -> (bool, Optional[int])
+
+    The new signature uses per-repo status from the status file for fast checks.
+    """
+    # New signature: should_backup("repo-name", interval_seconds=900)
+    if isinstance(repo_name_or_runner, str) and interval_seconds is not None:
+        return should_backup_per_repo(repo_name_or_runner, interval_seconds, tolerance)
+
+    # Also handle: should_backup("repo-name", 900)
+    if isinstance(repo_name_or_runner, str) and isinstance(repo_config_or_interval, int):
+        return should_backup_per_repo(repo_name_or_runner, repo_config_or_interval, tolerance)
+
+    # Old signature: should_backup(runner, repo_config)
+    # Delegate to original function
+    return _original_should_backup(repo_name_or_runner, repo_config_or_interval, tolerance)
+
+
+def get_repository_health(repo_name: str, stale_minutes: int) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """Get health status for a repository from cached data.
+
+    Uses per-repo status key (not per-source).
+
+    Args:
+        repo_name: Name of the repository
+        stale_minutes: Consider stale if no backup within this many minutes
+
+    Returns:
+        Tuple of (is_healthy, status_message, backup_info)
+    """
+    status = _load_status_file()
+    backup_info = status.get('backup', {}).get(repo_name, {})
+
+    if not backup_info:
+        return False, "No backup data", None
+
+    last_backup_str = backup_info.get('last_backup')
+    if not last_backup_str:
+        return False, "Never backed up", backup_info
+
+    try:
+        last_backup = datetime.fromisoformat(last_backup_str.replace('Z', '+00:00'))
+    except ValueError:
+        return False, "Invalid backup timestamp", backup_info
+
+    age_minutes = (datetime.now(timezone.utc) - last_backup).total_seconds() / 60
+
+    # Format age for display
+    if age_minutes < 60:
+        age_str = f"{int(age_minutes)}m"
+    elif age_minutes < 1440:
+        hours = int(age_minutes // 60)
+        mins = int(age_minutes % 60)
+        age_str = f"{hours}h {mins}m"
+    else:
+        days = int(age_minutes // 1440)
+        hours = int((age_minutes % 1440) // 60)
+        age_str = f"{days}d {hours}h"
+
+    is_healthy = age_minutes <= stale_minutes
+    status_msg = f"{age_str} ago"
+
+    return is_healthy, status_msg, backup_info

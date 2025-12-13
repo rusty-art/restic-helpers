@@ -12,10 +12,13 @@ Features:
 - Detailed diff view showing recent changes (--details)
 - Quiet mode for scheduled runs
 - Repository integrity check (--check)
+- Fast mode: reads from status file instead of querying restic (~10ms vs ~5s)
+- Thorough mode (--thorough): queries restic directly for accurate data
 
 Usage:
-    python restic-health-check.py              # Quick check, alert if stale
-    python restic-health-check.py --details    # Show recent changes
+    python restic-health-check.py              # Quick check using status file (fast)
+    python restic-health-check.py --thorough   # Query restic directly (slower but accurate)
+    python restic-health-check.py --details    # Show recent changes (queries restic)
     python restic-health-check.py --check      # Run repository integrity check
     python restic-health-check.py --register   # Register scheduled task only
     python restic-health-check.py --repo myrepo # Check specific repo only
@@ -288,9 +291,9 @@ def check_repository_health(
     age_str = format_age(age_minutes)
 
     if is_healthy:
-        status = f"OK ({age_str} ago)"
+        status = f"OK (queried, backup {age_str} ago)"
     else:
-        status = f"STALE ({age_str} ago, threshold: {format_age(stale_minutes)})"
+        status = f"STALE (queried, backup {age_str} ago, threshold: {format_age(stale_minutes)})"
 
     if verbose:
         short_id = latest.get('short_id', latest.get('id', 'unknown')[:8])
@@ -792,7 +795,8 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python restic-health-check.py                  Run health check (default action)
+  python restic-health-check.py                  Fast check using status file (default)
+  python restic-health-check.py --thorough       Query restic directly (slower but accurate)
   python restic-health-check.py --details        Show detailed snapshot history
   python restic-health-check.py --no-toast       Print result instead of toast
   python restic-health-check.py --test           Show fake failure to test notifications
@@ -824,6 +828,8 @@ Examples:
                         help="Print warnings instead of toast notification")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="Show detailed status of each repo checked (during health check)")
+    parser.add_argument("--thorough", action="store_true",
+                        help="Query restic directly instead of using cached status (slower but more accurate)")
 
     # Common options
     mode_group = parser.add_mutually_exclusive_group()
@@ -916,18 +922,40 @@ Examples:
     for repo in repos:
         repo_name = repo.get('name', 'unknown')
 
-        is_healthy, status, latest = check_repository_health(
-            runner, repo, stale_minutes, verbose=args.details
-        )
+        # Use fast status file check by default, unless --thorough or --details
+        use_fast_check = not args.thorough and not args.details and not args.check
+        used_fallback = False
+
+        if use_fast_check:
+            # Try fast check from status file first
+            # Pass sources for fallback to change_checks when backup entry is missing
+            repo_sources = repo.get('sources', [])
+            is_healthy, status, latest = utils.get_repository_health_from_status(
+                repo_name, stale_minutes, sources=repo_sources
+            )
+
+            # If no status data available, fall back to restic query
+            if latest is None:
+                used_fallback = True
+                is_healthy, status, latest = check_repository_health(
+                    runner, repo, stale_minutes, verbose=args.details
+                )
+        else:
+            # --thorough or --details: query restic directly
+            is_healthy, status, latest = check_repository_health(
+                runner, repo, stale_minutes, verbose=args.details
+            )
 
         if is_healthy:
             healthy_repos.append(repo_name)
             if not args.scheduled:
-                print(f"[OK]    {repo_name}: {status}")
+                fallback_marker = " (queried)" if used_fallback else ""
+                print(f"[OK]    {repo_name}: {status}{fallback_marker}")
         else:
             unhealthy_repos.append(repo_name)
             if not args.scheduled:
-                print(f"[WARN]  {repo_name}: {status}")
+                fallback_marker = " (queried)" if used_fallback else ""
+                print(f"[WARN]  {repo_name}: {status}{fallback_marker}")
             all_messages.append(f"{repo_name}: {status}")
 
         # Verbose mode - show recent snapshots for this repo (inline)
@@ -995,16 +1023,37 @@ Examples:
     sync_from_errors = check_sync_from_errors(repo_filter_list)
 
     # Check if backup schedule stopped (no recent backups within health check interval)
+    # Use cached data in fast mode, query restic in thorough mode
     schedule_stopped = False
     most_recent_backup = None
-    for repo in repos:
-        latest = get_latest_snapshot(runner, repo)
-        if latest:
-            age = get_snapshot_age_minutes(latest)
-            if age is not None:
-                snap_time = datetime.now(timezone.utc) - timedelta(minutes=age)
-                if most_recent_backup is None or snap_time > most_recent_backup:
-                    most_recent_backup = snap_time
+
+    if args.thorough:
+        # Thorough mode: query restic directly for each repo
+        for repo in repos:
+            latest = get_latest_snapshot(runner, repo)
+            if latest:
+                age = get_snapshot_age_minutes(latest)
+                if age is not None:
+                    snap_time = datetime.now(timezone.utc) - timedelta(minutes=age)
+                    if most_recent_backup is None or snap_time > most_recent_backup:
+                        most_recent_backup = snap_time
+    else:
+        # Fast mode: use status file data (per-repo keys)
+        status = utils._load_status_file()
+        backup_status = status.get('backup', {})
+        for repo in repos:
+            repo_name = repo.get('name', 'unknown')
+            # Look up by repo name (per-repo status, not per-source)
+            val = backup_status.get(repo_name)
+            if val:
+                last_backup_str = val.get('last_backup')
+                if last_backup_str:
+                    try:
+                        last_backup = datetime.fromisoformat(last_backup_str.replace('Z', '+00:00'))
+                        if most_recent_backup is None or last_backup > most_recent_backup:
+                            most_recent_backup = last_backup
+                    except (ValueError, TypeError):
+                        pass
 
     if most_recent_backup is not None:
         minutes_since = (datetime.now(timezone.utc) - most_recent_backup).total_seconds() / 60
@@ -1126,7 +1175,7 @@ Examples:
         elif not args.scheduled:
             print(f"\n[FAIL] Backup Errors ({len(backup_errors)})")
             for e in backup_errors:
-                print(f"  - {e['repo']} ({e.get('source', 'unknown')}): {e['error']}")
+                print(f"  - {e['repo']}: {e['error']}")
 
     # Alert: Sync-from errors
     if sync_from_errors:
