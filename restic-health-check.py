@@ -1079,7 +1079,15 @@ Examples:
     if schedule_stopped and most_recent_backup:
         hours_ago = minutes_since / 60
         age_str = f"{hours_ago / 24:.1f} days" if hours_ago >= 24 else f"{hours_ago:.1f} hours"
-        sched_msg = f"Backups not running! Last: {age_str} ago"
+        # Include affected repos in the message
+        if unhealthy_repos:
+            if len(unhealthy_repos) <= 2:
+                repos_str = ", ".join(unhealthy_repos)
+            else:
+                repos_str = f"{unhealthy_repos[0]}, {unhealthy_repos[1]} +{len(unhealthy_repos)-2} more"
+            sched_msg = f"Last: {age_str} ago. Stale: {repos_str}"
+        else:
+            sched_msg = f"Backups not running! Last: {age_str} ago"
         if use_toast:
             utils.show_toast_notification("[WARN] Backup Schedule Stopped", sched_msg)
         elif not args.scheduled:
@@ -1096,8 +1104,10 @@ Examples:
         title = "Restic Backup Alert"
         if len(unhealthy_repos) == 1:
             message = f"Backup stale: {unhealthy_repos[0]}"
+        elif len(unhealthy_repos) <= 3:
+            message = f"Stale: {', '.join(unhealthy_repos)}"
         else:
-            message = f"{len(unhealthy_repos)} backups need attention"
+            message = f"Stale: {', '.join(unhealthy_repos[:2])} +{len(unhealthy_repos)-2} more"
 
         if use_toast:
             utils.show_toast_notification(title, message)
@@ -1138,8 +1148,10 @@ Examples:
             age = datetime.now(timezone.utc) - s['last_sync']
             days = age.days
             sync_msg = f"{s['repo']}: no sync in {days} days"
+        elif len(stale_syncs) <= 3:
+            sync_msg = "Stale: " + ", ".join(s['repo'] for s in stale_syncs)
         else:
-            sync_msg = f"{len(stale_syncs)} repos have stale cloud syncs"
+            sync_msg = f"Stale: {stale_syncs[0]['repo']}, {stale_syncs[1]['repo']} +{len(stale_syncs)-2} more"
 
         if use_toast:
             utils.show_toast_notification("[WARN] Cloud Sync Warning", sync_msg)
@@ -1151,8 +1163,10 @@ Examples:
         if len(prune_errors) == 1:
             e = prune_errors[0]
             prune_msg = f"{e['repo']}: {e['error']}"
+        elif len(prune_errors) <= 3:
+            prune_msg = "Repos: " + ", ".join(e['repo'] for e in prune_errors)
         else:
-            prune_msg = f"{len(prune_errors)} repos have prune errors"
+            prune_msg = f"Repos: {prune_errors[0]['repo']}, {prune_errors[1]['repo']} +{len(prune_errors)-2} more"
 
         if use_toast:
             utils.show_toast_notification("[WARN] Prune Error", prune_msg)
@@ -1166,8 +1180,10 @@ Examples:
         if len(backup_errors) == 1:
             e = backup_errors[0]
             backup_msg = f"{e['repo']}: {e['error']}"
+        elif len(backup_errors) <= 3:
+            backup_msg = "Failed: " + ", ".join(e['repo'] for e in backup_errors)
         else:
-            backup_msg = f"{len(backup_errors)} backup(s) have errors"
+            backup_msg = f"Failed: {backup_errors[0]['repo']}, {backup_errors[1]['repo']} +{len(backup_errors)-2} more"
 
         if use_toast:
             utils.show_toast_notification(f"[FAIL] Backup Failed ({len(backup_errors)})", backup_msg)
@@ -1181,8 +1197,10 @@ Examples:
         if len(sync_from_errors) == 1:
             e = sync_from_errors[0]
             sync_from_msg = f"{e['repo']}: {e['error']}"
+        elif len(sync_from_errors) <= 3:
+            sync_from_msg = "Failed: " + ", ".join(e['repo'] for e in sync_from_errors)
         else:
-            sync_from_msg = f"{len(sync_from_errors)} sync-from operation(s) have errors"
+            sync_from_msg = f"Failed: {sync_from_errors[0]['repo']}, {sync_from_errors[1]['repo']} +{len(sync_from_errors)-2} more"
 
         if use_toast:
             utils.show_toast_notification(f"[FAIL] Sync-from Failed ({len(sync_from_errors)})", sync_from_msg)
