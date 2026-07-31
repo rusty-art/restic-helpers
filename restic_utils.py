@@ -460,6 +460,11 @@ VALID_REPO_FIELDS = {
 
 REQUIRED_REPO_FIELDS = {'name', 'repo', 'sources'}
 
+# How long to wait before retrying a prune that failed. Prevents a persistently
+# failing prune from being retried on every backup run, while still recovering
+# well within the (much longer) configured prune-interval.
+PRUNE_RETRY_BACKOFF_SECONDS = 6 * 3600
+
 
 def validate_source_paths(sources: List[str], repo_name: str) -> Tuple[bool, List[str]]:
     """Validate that source paths exist.
@@ -893,6 +898,47 @@ class ResticRunner:
             pass
 
         return False, 0
+
+    def unlock_repository(
+        self,
+        repo_config: Dict[str, Any],
+        dry_run: bool = False,
+    ) -> Tuple[bool, str]:
+        """Remove stale locks from a repository.
+
+        Runs plain `restic unlock`, which removes only locks restic itself
+        considers stale (owner process gone). `--remove-all` is deliberately
+        never used, so a lock held by a running backup is left alone.
+
+        Args:
+            repo_config: Repository configuration dict
+            dry_run: If True, log the command but don't execute
+
+        Returns:
+            Tuple of (success, message) - message is stdout on success, stderr on failure
+        """
+        success, stdout, stderr, _ = self.run(
+            ["unlock"],
+            repo_config=repo_config,
+            dry_run=dry_run,
+            capture_output=True
+        )
+        return success, (stdout if success else stderr).strip()
+
+
+def is_lock_error(message: Optional[str]) -> bool:
+    """Check whether a restic error message indicates a repository lock conflict.
+
+    Args:
+        message: stderr text from a failed restic command
+
+    Returns:
+        True if the failure was caused by an existing repository lock.
+    """
+    if not message:
+        return False
+    lowered = message.lower()
+    return "already locked" in lowered or "unable to create lock" in lowered
 
 
 def format_timestamp_local(time_str: str) -> str:
@@ -1413,30 +1459,68 @@ def cleanup_status_file(valid_repo_names: List[str]) -> None:
         _save_status_file(status)
 
 
+def _parse_status_timestamp(value: Optional[str]) -> Optional[datetime]:
+    """Parse an ISO timestamp from the status file, tolerating bad data."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _get_prune_entry(repo_name: str) -> Dict[str, Any]:
+    """Get the raw prune status entry for a repository (empty dict if none)."""
+    status = _load_status_file()
+    entry = status.get("prune", {}).get(repo_name, {})
+    return entry if isinstance(entry, dict) else {}
+
+
 def get_last_prune_time(repo_name: str) -> Optional[datetime]:
-    """Get the last successful prune time for a repository.
+    """Get the last *successful* prune time for a repository.
+
+    Failed attempts must not count, otherwise a prune that fails (e.g. blocked
+    by a stale lock) would reset the interval clock and not be retried for a
+    full prune-interval.
 
     Args:
         repo_name: Name of the repository
 
     Returns:
-        datetime of last prune, or None if never pruned.
+        datetime of last successful prune, or None if never pruned successfully.
     """
-    status = _load_status_file()
-    prune_status = status.get("prune", {}).get(repo_name, {})
-    last_prune_str = prune_status.get("last_prune")
+    entry = _get_prune_entry(repo_name)
 
-    if not last_prune_str:
-        return None
+    last_success = _parse_status_timestamp(entry.get("last_success"))
+    if last_success is not None:
+        return last_success
 
-    try:
-        return datetime.fromisoformat(last_prune_str.replace('Z', '+00:00'))
-    except (ValueError, TypeError):
-        return None
+    # Backwards compatibility: entries written before 'last_success' existed
+    # only carry 'last_prune', which is trustworthy when that attempt succeeded.
+    if entry.get("success", True):
+        return _parse_status_timestamp(entry.get("last_prune"))
+
+    return None
+
+
+def get_last_prune_attempt(repo_name: str) -> Tuple[Optional[datetime], bool]:
+    """Get the last prune attempt time and whether it succeeded.
+
+    Args:
+        repo_name: Name of the repository
+
+    Returns:
+        Tuple of (attempt_time, succeeded). attempt_time is None if never attempted.
+    """
+    entry = _get_prune_entry(repo_name)
+    return _parse_status_timestamp(entry.get("last_prune")), bool(entry.get("success", True))
 
 
 def update_prune_status(repo_name: str, success: bool, error: Optional[str] = None) -> None:
     """Update the prune status for a repository.
+
+    'last_prune' records the attempt; 'last_success' records the last time the
+    prune actually succeeded and is what drives the prune interval.
 
     Args:
         repo_name: Name of the repository
@@ -1447,8 +1531,13 @@ def update_prune_status(repo_name: str, success: bool, error: Optional[str] = No
     if "prune" not in status:
         status["prune"] = {}
 
+    now = datetime.now(timezone.utc).isoformat()
+    previous = status["prune"].get(repo_name, {})
+    previous_success = previous.get("last_success") if isinstance(previous, dict) else None
+
     status["prune"][repo_name] = {
-        "last_prune": datetime.now(timezone.utc).isoformat(),
+        "last_prune": now,
+        "last_success": now if success else previous_success,
         "success": success,
         "error": error
     }
@@ -1670,7 +1759,7 @@ def should_prune(repo_config: Dict[str, Any], default_interval_seconds: int = 4 
     Returns:
         Tuple of (should_prune, elapsed_seconds, interval_seconds)
         - should_prune: True if prune should run
-        - elapsed_seconds: Seconds since last prune (None if never pruned)
+        - elapsed_seconds: Seconds since last successful prune (None if never pruned)
         - interval_seconds: Configured interval (0 if disabled)
     """
     repo_name = repo_config.get('name', '')
@@ -1683,16 +1772,24 @@ def should_prune(repo_config: Dict[str, Any], default_interval_seconds: int = 4 
     if interval_seconds == 0:
         return False, None, 0
 
-    # Check last prune time
-    last_prune = get_last_prune_time(repo_name)
-    if last_prune is None:
-        # Never pruned - should prune
-        return True, None, interval_seconds
-
     now = datetime.now(timezone.utc)
-    elapsed = (now - last_prune).total_seconds()
 
-    return elapsed >= interval_seconds, int(elapsed), interval_seconds
+    # Interval is measured from the last *successful* prune
+    last_prune = get_last_prune_time(repo_name)
+    elapsed = int((now - last_prune).total_seconds()) if last_prune is not None else None
+
+    if elapsed is not None and elapsed < interval_seconds:
+        return False, elapsed, interval_seconds
+
+    # Prune is due. Back off if the previous attempt failed, so a persistently
+    # failing prune retries periodically instead of on every backup run.
+    last_attempt, attempt_succeeded = get_last_prune_attempt(repo_name)
+    if last_attempt is not None and not attempt_succeeded:
+        backoff = min(PRUNE_RETRY_BACKOFF_SECONDS, interval_seconds)
+        if (now - last_attempt).total_seconds() < backoff:
+            return False, elapsed, interval_seconds
+
+    return True, elapsed, interval_seconds
 
 
 def format_duration(seconds: int) -> str:

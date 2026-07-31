@@ -512,6 +512,51 @@ def get_snapshot_summary(
         return None
 
 
+def run_with_stale_lock_retry(
+    runner: utils.ResticRunner,
+    cmd: List[str],
+    repo_config: Dict[str, Any],
+    dry_run: bool = False,
+    capture_output: bool = True,
+) -> Tuple[bool, str, str, Optional[Any]]:
+    """Run a restic command; if it fails on a repository lock, remove stale
+    locks and retry once.
+
+    A lock left behind by an interrupted restic run blocks backup and prune
+    indefinitely. `restic unlock` only removes locks whose owner process is
+    gone, so this never disturbs a restic run that is genuinely in progress.
+
+    Args:
+        runner: ResticRunner instance
+        cmd: Restic command args (as passed to runner.run)
+        repo_config: Repository configuration dict
+        dry_run: If True, log commands but don't execute
+        capture_output: Passed through to runner.run
+
+    Returns:
+        Same tuple as runner.run: (success, stdout, stderr, process)
+    """
+    result = runner.run(
+        cmd, repo_config=repo_config, dry_run=dry_run, capture_output=capture_output
+    )
+    success, _, stderr, _ = result
+
+    if success or not utils.is_lock_error(stderr):
+        return result
+
+    print(f"[restic] Repository is locked - removing stale locks and retrying...")
+    unlocked, unlock_msg = runner.unlock_repository(repo_config, dry_run=dry_run)
+    if not unlocked:
+        print(f"[restic] Warning: Could not remove stale locks: {unlock_msg}")
+        return result
+
+    if unlock_msg:
+        print(f"[restic] {unlock_msg}")
+    return runner.run(
+        cmd, repo_config=repo_config, dry_run=dry_run, capture_output=capture_output
+    )
+
+
 def run_backup_job(
     runner: utils.ResticRunner,
     repo_config: Dict[str, Any],
@@ -619,9 +664,10 @@ def run_backup_job(
                 if capture_json:
                     backup_cmd.append("--json")
 
-                success, stdout, stderr, _ = runner.run(
+                success, stdout, stderr, _ = run_with_stale_lock_retry(
+                    runner,
                     backup_cmd,
-                    repo_config=repo_config,
+                    repo_config,
                     dry_run=dry_run,
                     capture_output=capture_json or (not scheduled)
                 )
@@ -708,9 +754,14 @@ def run_backup_job(
             print(f"[prune] Auto-pruning (never pruned before)")
         else:
             print(f"[prune] Auto-pruning (last prune: {utils.format_duration(elapsed_seconds)} ago)")
-    elif elapsed_seconds is not None:
+    elif elapsed_seconds is None:
+        print(f"[prune] Skipping prune (previous attempt failed, will retry later)")
+    else:
         remaining = interval_seconds - elapsed_seconds
-        print(f"[prune] Skipping prune (last: {utils.format_duration(elapsed_seconds)} ago, next in ~{utils.format_duration(remaining)})")
+        if remaining > 0:
+            print(f"[prune] Skipping prune (last: {utils.format_duration(elapsed_seconds)} ago, next in ~{utils.format_duration(remaining)})")
+        else:
+            print(f"[prune] Skipping prune (due, but previous attempt failed - will retry later)")
 
     forget_cmd = build_forget_command(repo_config, prune=will_prune)
 
@@ -723,9 +774,10 @@ def run_backup_job(
         action = "Applying retention policy" + (" and pruning" if will_prune else "")
         print(f"[restic] {action}...")
 
-        success, stdout, stderr, _ = runner.run(
+        success, stdout, stderr, _ = run_with_stale_lock_retry(
+            runner,
             forget_cmd,
-            repo_config=repo_config,
+            repo_config,
             dry_run=dry_run,
             capture_output=True
         )
