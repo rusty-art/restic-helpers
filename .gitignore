@@ -28,3 +28,6 @@ htmlcov/
 
 # Serena (MCP tool cache)
 .serena/
+
+# Claude Code local settings (machine-specific permissions)
+.claude/settings.local.json
