@@ -183,7 +183,9 @@ repositories:
 
   # WSL (Windows Subsystem for Linux) repository example
   # Runs restic inside WSL to avoid Windows permission errors when backing up Linux files
-  # Requires: restic installed inside WSL (sudo apt install restic)
+  # Requires: restic installed inside WSL. Ubuntu apt ships a stale 0.16.x; install the
+  # upstream binary instead: https://restic.readthedocs.io/en/stable/020_installation.html#official-binaries
+  # (download to /usr/local/bin/restic; then "sudo restic self-update" keeps it current)
   # - name: linux-src-backup
   #   repo: "C:/restic-repos/linux-src"  # Windows path - auto-converted to /mnt/c/...
   #   password_env: "RESTIC_PASSWORD_LINUX"

@@ -695,7 +695,8 @@ def run_backup_job(
                                 files_unmodified=backup_stats.get('files_unmodified'),
                                 data_added=backup_stats.get('data_added'),
                                 total_bytes_processed=backup_stats.get('total_bytes_processed'),
-                                timestamp=backup_timestamp
+                                timestamp=backup_timestamp,
+                                duration_seconds=backup_stats.get('total_duration')
                             )
                             # Clear change flags - all sources are now backed up
                             utils.clear_change_flags(repo_name, valid_sources, timestamp=backup_timestamp)
@@ -724,6 +725,8 @@ def run_backup_job(
                             print(f"       Snapshot: {snapshot_id}")
                             if backup_stats.get('files_new', 0) or backup_stats.get('files_changed', 0):
                                 print(f"       New: {backup_stats.get('files_new', 0)}, Changed: {backup_stats.get('files_changed', 0)}")
+                            if backup_stats.get('total_duration') is not None:
+                                print(f"       Duration: {utils.format_duration(int(backup_stats['total_duration']))}")
 
                         # Record success with stats (per-repo, not per-source)
                         utils.update_backup_status(
@@ -734,7 +737,8 @@ def run_backup_job(
                             files_unmodified=backup_stats.get('files_unmodified'),
                             data_added=backup_stats.get('data_added'),
                             total_bytes_processed=backup_stats.get('total_bytes_processed'),
-                            timestamp=backup_timestamp
+                            timestamp=backup_timestamp,
+                            duration_seconds=backup_stats.get('total_duration')
                         )
                         # Clear change flags - all sources are now backed up
                         utils.clear_change_flags(repo_name, valid_sources, timestamp=backup_timestamp)

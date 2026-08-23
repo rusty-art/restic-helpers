@@ -319,16 +319,26 @@ def run_repository_check(
     repo_name = repo_config.get('name', 'unknown')
     print(f"[check] Running integrity check on {repo_name}...")
 
+    # --json (restic >= 0.18) gives a structured summary: error count, broken
+    # packs and restic's own repair suggestions. Older restic ignores the
+    # summary parse and we fall back to the exit code + stderr.
     success, stdout, stderr, _ = runner.run(
-        ["check"],
+        ["check", "--json"],
         repo_config=repo_config,
-        capture_output=False  # Show progress
+        capture_output=True
     )
+
+    summary = utils.parse_check_json_output(stdout)
+    if summary is not None:
+        passed, message = utils.format_check_result(summary)
+        if passed and success:
+            return True, message
+        detail = stderr.strip()
+        return False, f"{message}: {detail}" if detail else message
 
     if success:
         return True, "Repository check passed"
-    else:
-        return False, f"Repository check failed: {stderr}"
+    return False, f"Repository check failed: {stderr.strip()}"
 
 
 def show_recent_changes(
@@ -743,7 +753,13 @@ def check_backup_errors(repo_filter: Optional[List[str]] = None) -> List[Dict]:
 def check_sync_from_errors(config: Dict[str, Any], repo_filter: Optional[List[str]] = None) -> List[Dict]:
     """Check for sync-from errors in the status file.
 
+    Only reports errors whose repo/source/destination combo is still present
+    in the config. Entries left behind by a removed or disabled sync-from can
+    never be overwritten by a later success, so they are ignored rather than
+    alerted on forever.
+
     Args:
+        config: Full configuration dict
         repo_filter: Optional list of repo names to check
 
     Returns:
@@ -763,13 +779,7 @@ def check_sync_from_errors(config: Dict[str, Any], repo_filter: Optional[List[st
     if repo_filter:
         errors = [e for e in errors if e.get('repo') in repo_filter]
     return errors
-    Only reports errors whose repo/source/destination combo is still present
-    in the config. Entries left behind by a removed or disabled sync-from can
-    never be overwritten by a later success, so they are ignored rather than
-    alerted on forever.
 
-
-        config: Full configuration dict
 
 def diagnose_rclone_issues(dest_id: str) -> List[str]:
     """Run rclone diagnostics when sync failures are detected.

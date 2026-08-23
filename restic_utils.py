@@ -694,7 +694,9 @@ class ResticRunner:
                         encoding='utf-8',
                         creationflags=creation_flags
                     )
-                    return result.returncode == 0, result.stdout, result.stderr, None
+                    # restic >= 0.19 emits fatal errors as JSON on stderr under --json;
+                    # convert to plain text so status files / toasts stay readable.
+                    return result.returncode == 0, result.stdout, normalize_restic_stderr(result.stderr), None
                 else:
                     result = subprocess.run(
                         cmd,
@@ -1544,6 +1546,10 @@ def update_prune_status(repo_name: str, success: bool, error: Optional[str] = No
     _save_status_file(status)
 
 
+_BACKUP_STAT_KEYS = ("files_new", "files_changed", "files_unmodified", "data_added",
+                     "total_bytes_processed", "duration_seconds")
+
+
 def update_backup_status(
     repo_name: str,
     success: bool,
@@ -1555,7 +1561,8 @@ def update_backup_status(
     data_added: Optional[int] = None,
     total_bytes_processed: Optional[int] = None,
     timestamp: Optional[str] = None,
-    skipped: bool = False
+    skipped: bool = False,
+    duration_seconds: Optional[float] = None
 ) -> None:
     """Update the backup status for a repository (per-repo, not per-source).
 
@@ -1573,6 +1580,7 @@ def update_backup_status(
         total_bytes_processed: Total bytes processed during backup
         timestamp: Optional ISO timestamp to use (for consistent timestamps across updates)
         skipped: Whether backup was skipped due to no changes detected
+        duration_seconds: Wall-clock seconds restic reported for the backup (total_duration)
 
     Note:
         - last_backup is only updated on SUCCESS when not skipped (used for health checks)
@@ -1613,6 +1621,8 @@ def update_backup_status(
             entry["data_added"] = data_added
         if total_bytes_processed is not None:
             entry["total_bytes_processed"] = total_bytes_processed
+        if duration_seconds is not None:
+            entry["duration_seconds"] = duration_seconds
         # Clear has_changes since we just backed up
         entry["last_check_has_changes"] = False
     elif success and skipped:
@@ -1622,7 +1632,7 @@ def update_backup_status(
         if "snapshot_id" in existing:
             entry["snapshot_id"] = existing["snapshot_id"]
         # Preserve stats from last successful backup
-        for stat_key in ["files_new", "files_changed", "files_unmodified", "data_added", "total_bytes_processed"]:
+        for stat_key in _BACKUP_STAT_KEYS:
             if stat_key in existing:
                 entry[stat_key] = existing[stat_key]
         # Clear has_changes since we verified no changes
@@ -1634,7 +1644,7 @@ def update_backup_status(
         if "snapshot_id" in existing:
             entry["snapshot_id"] = existing["snapshot_id"]
         # Preserve stats from last successful backup
-        for stat_key in ["files_new", "files_changed", "files_unmodified", "data_added", "total_bytes_processed"]:
+        for stat_key in _BACKUP_STAT_KEYS:
             if stat_key in existing:
                 entry[stat_key] = existing[stat_key]
 
@@ -1739,6 +1749,7 @@ def get_sync_from_errors() -> List[Dict[str, Any]]:
         if not val.get("success", True):
             parts = key.split(":", 2)
             errors.append({
+                "key": key,
                 "repo": parts[0] if len(parts) > 0 else "unknown",
                 "source": parts[1] if len(parts) > 1 else "unknown",
                 "destination": parts[2] if len(parts) > 2 else "unknown",
@@ -1749,7 +1760,6 @@ def get_sync_from_errors() -> List[Dict[str, Any]]:
     return errors
 
 
-                "key": key,
 def should_prune(repo_config: Dict[str, Any], default_interval_seconds: int = 4 * 7 * 24 * 3600) -> Tuple[bool, Optional[int], Optional[int]]:
     """Check if a repository should be pruned based on its prune interval.
 
@@ -2403,6 +2413,10 @@ def parse_backup_json_output(stdout: str) -> Dict[str, Any]:
                     'data_added': data.get('data_added', 0),
                     'total_bytes_processed': data.get('total_bytes_processed', 0),
                     'snapshot_id': data.get('snapshot_id'),
+                    # total_duration: restic >= 0.17; backup_start/end: restic >= 0.19
+                    'total_duration': data.get('total_duration'),
+                    'backup_start': data.get('backup_start'),
+                    'backup_end': data.get('backup_end'),
                 }
         except json.JSONDecodeError:
             continue
@@ -2422,6 +2436,108 @@ def backup_has_changes(stats: Dict[str, Any]) -> bool:
     files_new = stats.get('files_new', 0)
     files_changed = stats.get('files_changed', 0)
     return files_new > 0 or files_changed > 0
+
+
+def normalize_restic_stderr(stderr: Optional[str]) -> str:
+    """Replace restic >= 0.19 JSON ``exit_error`` lines with their plain message.
+
+    When ``--json`` is passed, restic 0.19+ writes fatal errors to stderr as
+    ``{"message_type":"exit_error","code":N,"message":"..."}``. Callers store
+    and display stderr verbatim (status file, toasts, logs), so convert those
+    lines back to readable text. All other lines are preserved as-is.
+
+    Args:
+        stderr: Raw stderr from restic (may be None/empty)
+
+    Returns:
+        Normalized stderr text, stripped of surrounding whitespace.
+    """
+    if not stderr:
+        return ""
+
+    normalized_lines = []
+    for line in stderr.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('{') and '"exit_error"' in stripped:
+            try:
+                data = json.loads(stripped)
+                if data.get('message_type') == 'exit_error' and data.get('message'):
+                    normalized_lines.append(str(data['message']))
+                    continue
+            except json.JSONDecodeError:
+                pass
+        normalized_lines.append(line)
+
+    return "\n".join(normalized_lines).strip()
+
+
+def parse_check_json_output(stdout: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Parse ``restic check --json`` output (restic >= 0.18).
+
+    The check command emits one ``message_type="summary"`` line:
+    ``{"num_errors":N,"broken_packs":[...]|null,"suggest_repair_index":bool,"suggest_prune":bool}``
+
+    Args:
+        stdout: Full stdout from restic check --json
+
+    Returns:
+        Dict with keys num_errors, broken_packs (list), suggest_repair_index,
+        suggest_prune — or None if no summary line was found (older restic,
+        or output was not JSON).
+    """
+    if not stdout:
+        return None
+
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith('{'):
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if data.get('message_type') != 'summary':
+            continue
+        return {
+            'num_errors': int(data.get('num_errors') or 0),
+            'broken_packs': list(data.get('broken_packs') or []),
+            'suggest_repair_index': bool(data.get('suggest_repair_index', False)),
+            'suggest_prune': bool(data.get('suggest_prune', False)),
+        }
+
+    return None
+
+
+def format_check_result(summary: Dict[str, Any]) -> Tuple[bool, str]:
+    """Turn a parsed ``check --json`` summary into (passed, human message).
+
+    Args:
+        summary: Dict from parse_check_json_output()
+
+    Returns:
+        Tuple of (check_passed, message). The message names the error and
+        broken-pack counts and the repair commands restic itself suggests.
+    """
+    num_errors = summary.get('num_errors', 0)
+    broken_packs = summary.get('broken_packs', [])
+
+    if num_errors == 0 and not broken_packs:
+        return True, "Repository check passed"
+
+    parts = [f"Repository check found {num_errors} error(s)"]
+    if broken_packs:
+        parts.append(f"{len(broken_packs)} broken pack(s)")
+
+    suggestions = []
+    if summary.get('suggest_repair_index'):
+        suggestions.append("restic repair index")
+    if summary.get('suggest_prune'):
+        suggestions.append("restic prune")
+
+    message = ", ".join(parts)
+    if suggestions:
+        message += f" — suggested: {' then '.join(suggestions)}"
+    return False, message
 
 
 def get_repository_health_from_status(
