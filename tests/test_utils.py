@@ -90,6 +90,79 @@ class TestHealthCheckHelpers:
         assert 28 <= age <= 32
 
 
+class TestSyncFromErrorFiltering:
+    """check_sync_from_errors must only report combos still present in config."""
+
+    @pytest.fixture
+    def status_with_sync_errors(self, tmp_path):
+        """Status file with two failed sync-from entries for different repos."""
+        import json
+        from unittest.mock import patch
+        status_file = tmp_path / ".restic-helpers-status.json"
+        status_file.write_text(json.dumps({
+            "sync_from": {
+                "repo-a://wsl.localhost/Ubuntu/home/alice/projects:C:/copy": {
+                    "last_sync": "2026-08-11T05:36:03+00:00",
+                    "success": False,
+                    "error": "rclone sync failed with exit code 3"
+                },
+                "repo-b:remote:src:C:/dest": {
+                    "last_sync": "2026-08-12T00:00:00+00:00",
+                    "success": False,
+                    "error": "rclone sync failed with exit code 1"
+                }
+            }
+        }))
+        with patch.object(utils, 'STATUS_FILE', str(status_file)):
+            yield status_file
+
+    def test_configured_sync_error_reported(self, status_with_sync_errors):
+        """An error whose repo/source/destination is still configured is reported."""
+        config = {'repositories': [
+            {'name': 'repo-a', 'sync-from': [
+                {'type': 'rclone',
+                 'source': '//wsl.localhost/Ubuntu/home/alice/projects',
+                 'destination': 'C:/copy'}
+            ]},
+        ]}
+        errors = restic_health.check_sync_from_errors(config)
+        assert len(errors) == 1
+        assert errors[0]['repo'] == 'repo-a'
+
+    def test_unconfigured_sync_error_ignored(self, status_with_sync_errors):
+        """Stale errors for repos with no sync-from configured are dropped."""
+        config = {'repositories': [
+            {'name': 'repo-a'},  # sync-from removed/disabled
+            {'name': 'repo-b'},
+        ]}
+        assert restic_health.check_sync_from_errors(config) == []
+
+    def test_changed_source_destination_ignored(self, status_with_sync_errors):
+        """A stale error whose source/destination no longer matches config is dropped."""
+        config = {'repositories': [
+            {'name': 'repo-a', 'sync-from': [
+                {'type': 'rclone', 'source': '//new/source', 'destination': 'C:/copy'}
+            ]},
+        ]}
+        assert restic_health.check_sync_from_errors(config) == []
+
+    def test_repo_filter_applies(self, status_with_sync_errors):
+        """repo_filter still narrows the configured results."""
+        config = {'repositories': [
+            {'name': 'repo-a', 'sync-from': [
+                {'type': 'rclone',
+                 'source': '//wsl.localhost/Ubuntu/home/alice/projects',
+                 'destination': 'C:/copy'}
+            ]},
+            {'name': 'repo-b', 'sync-from': [
+                {'type': 'rclone', 'source': 'remote:src', 'destination': 'C:/dest'}
+            ]},
+        ]}
+        errors = restic_health.check_sync_from_errors(config, repo_filter=['repo-b'])
+        assert len(errors) == 1
+        assert errors[0]['repo'] == 'repo-b'
+
+
 class TestFindFilesHelpers:
     def test_parse_snapshot_time_zulu(self):
         """Test snapshot time parsing for Zulu time."""

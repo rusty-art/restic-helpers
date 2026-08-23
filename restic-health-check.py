@@ -740,7 +740,7 @@ def check_backup_errors(repo_filter: Optional[List[str]] = None) -> List[Dict]:
     return errors
 
 
-def check_sync_from_errors(repo_filter: Optional[List[str]] = None) -> List[Dict]:
+def check_sync_from_errors(config: Dict[str, Any], repo_filter: Optional[List[str]] = None) -> List[Dict]:
     """Check for sync-from errors in the status file.
 
     Args:
@@ -749,11 +749,27 @@ def check_sync_from_errors(repo_filter: Optional[List[str]] = None) -> List[Dict
     Returns:
         List of dicts with sync-from error info.
     """
-    errors = utils.get_sync_from_errors()
+    # Reconstruct status-file keys from config (sources may contain ':', so
+    # comparing raw keys is unambiguous where parsed source/destination isn't)
+    configured_keys = set()
+    for repo in config.get('repositories', []):
+        repo_name = repo.get('name', 'unknown')
+        for sync in repo.get('sync-from', []):
+            configured_keys.add(
+                f"{repo_name}:{sync.get('source', '')}:{sync.get('destination', '')}"
+            )
+
+    errors = [e for e in utils.get_sync_from_errors() if e.get('key') in configured_keys]
     if repo_filter:
         errors = [e for e in errors if e.get('repo') in repo_filter]
     return errors
+    Only reports errors whose repo/source/destination combo is still present
+    in the config. Entries left behind by a removed or disabled sync-from can
+    never be overwritten by a later success, so they are ignored rather than
+    alerted on forever.
 
+
+        config: Full configuration dict
 
 def diagnose_rclone_issues(dest_id: str) -> List[str]:
     """Run rclone diagnostics when sync failures are detected.
@@ -1019,7 +1035,7 @@ Examples:
     backup_errors = check_backup_errors(repo_filter_list)
 
     # Check for sync-from errors
-    sync_from_errors = check_sync_from_errors(repo_filter_list)
+    sync_from_errors = check_sync_from_errors(config, repo_filter_list)
 
     # Check if backup schedule stopped (no recent backups within health check interval)
     # Use cached data in fast mode, query restic in thorough mode

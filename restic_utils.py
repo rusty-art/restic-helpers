@@ -1749,6 +1749,7 @@ def get_sync_from_errors() -> List[Dict[str, Any]]:
     return errors
 
 
+                "key": key,
 def should_prune(repo_config: Dict[str, Any], default_interval_seconds: int = 4 * 7 * 24 * 3600) -> Tuple[bool, Optional[int], Optional[int]]:
     """Check if a repository should be pruned based on its prune interval.
 
