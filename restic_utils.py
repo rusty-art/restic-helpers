@@ -466,16 +466,20 @@ REQUIRED_REPO_FIELDS = {'name', 'repo', 'sources'}
 PRUNE_RETRY_BACKOFF_SECONDS = 6 * 3600
 
 
-def validate_source_paths(sources: List[str], repo_name: str) -> Tuple[bool, List[str]]:
+def validate_source_paths(sources: List[str], repo_name: str, wsl: bool = False) -> Tuple[bool, List[str]]:
     """Validate that source paths exist.
 
     Args:
         sources: List of source paths to validate
         repo_name: Name of the repository (for error messages)
+        wsl: True for `wsl: true` repos - their sources are Linux paths that
+             cannot be checked from Windows, so validation is skipped
 
     Returns:
         Tuple of (all_valid, list_of_warning_messages)
     """
+    if wsl:
+        return True, []
     warnings = []
     for source in sources:
         if not os.path.exists(source):
@@ -539,7 +543,7 @@ def load_config(config_path: Optional[str] = None, validate_sources: bool = True
 
         # Validate source paths exist (optional, but warn if not)
         if validate_sources and 'sources' in repo:
-            _, source_warnings = validate_source_paths(repo['sources'], repo_name)
+            _, source_warnings = validate_source_paths(repo['sources'], repo_name, wsl=repo.get('wsl', False))
             for warning in source_warnings:
                 print(warning, file=sys.stderr)
 
