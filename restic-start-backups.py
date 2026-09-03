@@ -678,28 +678,24 @@ def run_backup_job(
                     backup_stats = utils.parse_backup_json_output(stdout)
 
                 if not success:
-                    # Check for partial success (exit code 3 = some files couldn't be read)
+                    # Exit code 3 = snapshot created but some files could NOT be read.
+                    # That snapshot is incomplete: treat it as a failure so the health
+                    # check surfaces it and the next cycle retries (last_backup is not
+                    # advanced and change flags are left set). Seen 2026-09-03 when a
+                    # VSS shadow vanished mid-run and 140 files were silently missing.
                     if "incomplete" in stderr.lower() or "warning" in stderr.lower():
-                        print(f"[restic] Backup completed with warnings")
-                        print(f"       {stderr.strip()}")
-                        backup_ran = True  # Partial success still creates a snapshot
-                        # Record partial success with stats (per-repo)
+                        errs = utils.parse_backup_errors(f"{stdout}\n{stderr}")
+                        snapshot_id = backup_stats.get('snapshot_id') or 'unknown'
+                        where = f" (first: {errs['first_item']})" if errs['first_item'] else ""
+                        error_msg = (f"Partial backup (restic exit 3): {errs['count']} file(s) "
+                                     f"unreadable{where}; incomplete snapshot {snapshot_id[:8]}")
+                        logging.error(f"[restic] {error_msg}")
+                        backup_errors.append(error_msg)
+                        backup_ran = True  # A (partial) snapshot does exist
                         if not dry_run:
-                            summary = get_snapshot_summary(runner, repo_config)
                             utils.update_backup_status(
-                                repo_name, success=True,
-                                error=f"Completed with warnings: {stderr.strip()[:200]}",
-                                snapshot_id=summary.get('short_id') if summary else backup_stats.get('snapshot_id'),
-                                files_new=backup_stats.get('files_new'),
-                                files_changed=backup_stats.get('files_changed'),
-                                files_unmodified=backup_stats.get('files_unmodified'),
-                                data_added=backup_stats.get('data_added'),
-                                total_bytes_processed=backup_stats.get('total_bytes_processed'),
-                                timestamp=backup_timestamp,
-                                duration_seconds=backup_stats.get('total_duration')
+                                repo_name, success=False, error=error_msg, timestamp=backup_timestamp
                             )
-                            # Clear change flags - all sources are now backed up
-                            utils.clear_change_flags(repo_name, valid_sources, timestamp=backup_timestamp)
                     else:
                         error_msg = f"Backup failed: {stderr}"
                         logging.error(f"[restic] {error_msg}")

@@ -2381,6 +2381,38 @@ def get_change_detection_method(
     return 'dry-run'
 
 
+def parse_backup_errors(output: str) -> Dict[str, Any]:
+    """Count restic error events in `backup --json` output.
+
+    Restic emits one {"message_type": "error", ...} line per file it could
+    not read and still exits 3 with a snapshot that is missing those files.
+    Restic interleaves these with stdout/stderr, so pass whatever was captured.
+
+    Args:
+        output: Combined stdout/stderr from restic backup --json
+
+    Returns:
+        {"count": <number of error events>, "first_item": <path of the first
+        error's "item", or None>}
+    """
+    count = 0
+    first_item = None
+    for line in (output or "").split('\n'):
+        line = line.strip()
+        if not line.startswith('{'):
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if data.get('message_type') != 'error':
+            continue
+        count += 1
+        if first_item is None:
+            first_item = data.get('item') or None
+    return {"count": count, "first_item": first_item}
+
+
 def parse_backup_json_output(stdout: str) -> Dict[str, Any]:
     """Parse restic backup --json output for summary stats.
 
