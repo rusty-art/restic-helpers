@@ -497,7 +497,10 @@ def get_snapshot_summary(
         if not snapshots:
             return None
 
-        latest = snapshots[0]
+        # --latest 1 returns one snapshot per path/host group, unordered
+        latest = utils.newest_snapshot(snapshots)
+        if not latest:
+            return None
         time_str = latest.get('time', '')
         time_display = utils.format_timestamp_local(time_str) if time_str else 'unknown'
 

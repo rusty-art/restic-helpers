@@ -1832,6 +1832,70 @@ def format_duration(seconds: int) -> str:
         return f"{seconds}s"
 
 
+def parse_snapshot_time(time_str: str) -> Optional[datetime]:
+    """Parse a restic snapshot timestamp.
+
+    Restic emits nanosecond precision ("2024-12-11T10:30:00.123456789+11:00")
+    but datetime.fromisoformat() accepts at most microseconds, so the
+    fractional part is truncated to 6 digits.
+
+    Args:
+        time_str: Snapshot 'time' field
+
+    Returns:
+        Parsed datetime, or None if absent/unparsable.
+    """
+    if not time_str:
+        return None
+
+    if '.' in time_str:
+        base, frac_and_tz = time_str.split('.', 1)
+        # Find where the timezone starts (+/- after the decimal)
+        for i, c in enumerate(frac_and_tz):
+            if c in '+-' and i > 0:
+                time_str = f"{base}.{frac_and_tz[:i][:6]}{frac_and_tz[i:]}"
+                break
+        else:
+            # No timezone offset (e.g. trailing 'Z' or naive)
+            frac = frac_and_tz[:-1] if frac_and_tz.endswith('Z') else frac_and_tz
+            suffix = 'Z' if frac_and_tz.endswith('Z') else ''
+            time_str = f"{base}.{frac[:6]}{suffix}"
+
+    try:
+        return datetime.fromisoformat(time_str.replace('Z', '+00:00'))
+    except (ValueError, TypeError) as e:
+        logging.debug(f"Error parsing snapshot time {time_str!r}: {e}")
+        return None
+
+
+def newest_snapshot(snapshots: Optional[List[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    """Return the most recent snapshot from a `restic snapshots --json` list.
+
+    `--latest N` returns N snapshots PER path/host GROUP, not N overall, and
+    the groups are not ordered by time. Indexing [0] therefore picks an
+    arbitrary group - which silently reports a stale backup time as soon as a
+    repo has more than one set of source paths.
+
+    Args:
+        snapshots: Parsed snapshot dicts (may be empty or None)
+
+    Returns:
+        The snapshot with the newest parsable 'time'. If no time parses, the
+        first snapshot is returned so callers still get something usable.
+    """
+    if not snapshots:
+        return None
+
+    newest = None
+    newest_time = None
+    for snap in snapshots:
+        snap_time = parse_snapshot_time(snap.get('time', ''))
+        if snap_time is not None and (newest_time is None or snap_time > newest_time):
+            newest, newest_time = snap, snap_time
+
+    return newest if newest is not None else snapshots[0]
+
+
 def get_latest_snapshot_time(runner: 'ResticRunner', repo_config: Dict[str, Any]) -> Optional[datetime]:
     """Query restic for the latest snapshot timestamp.
 
@@ -1853,30 +1917,14 @@ def get_latest_snapshot_time(runner: 'ResticRunner', repo_config: Dict[str, Any]
         return None
 
     try:
-        snapshots = json.loads(stdout)
-        if not snapshots:
-            return None
-
-        # Handle timezone format: "2024-12-11T10:30:00.123456789+11:00"
-        # Python's fromisoformat() only handles up to 6 decimal places (microseconds)
-        time_str = snapshots[0]['time']
-
-        # Truncate nanoseconds to microseconds if present
-        if '.' in time_str:
-            base, frac_and_tz = time_str.split('.', 1)
-            # Find where timezone starts (+ or - after the decimal)
-            for i, c in enumerate(frac_and_tz):
-                if c in '+-' and i > 0:
-                    frac = frac_and_tz[:i][:6]  # max 6 digits for microseconds
-                    tz = frac_and_tz[i:]
-                    time_str = f"{base}.{frac}{tz}"
-                    break
-
-        return datetime.fromisoformat(time_str.replace('Z', '+00:00'))
-
-    except (json.JSONDecodeError, KeyError, IndexError, ValueError) as e:
-        logging.debug(f"Error parsing snapshot time: {e}")
+        latest = newest_snapshot(json.loads(stdout))
+    except json.JSONDecodeError as e:
+        logging.debug(f"Error parsing snapshots JSON: {e}")
         return None
+
+    if not latest:
+        return None
+    return parse_snapshot_time(latest.get('time', ''))
 
 
 def should_backup(

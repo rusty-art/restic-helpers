@@ -193,9 +193,8 @@ def get_latest_snapshot(
         return None
 
     try:
-        snapshots = json.loads(stdout)
-        if snapshots:
-            return snapshots[0]
+        # --latest 1 returns one snapshot per path/host group, unordered
+        return utils.newest_snapshot(json.loads(stdout))
     except (json.JSONDecodeError, IndexError):
         pass
 
